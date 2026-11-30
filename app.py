@@ -149,12 +149,26 @@ def get_env_port(value, name):
         raise ValueError(f"环境变量 {name} 端口超出范围：{port}")
     return port
 def get_listen_port():
-    for value, name in ((PLATFORM_PORT, "PORT"), (ANYTLS_PORT, "ANYTLS_PORT"), (SERVER_PORT, "SERVER_PORT")):
+    # 1. 按优先级读取环境变量
+    for value, name in (
+        (PLATFORM_PORT, "PORT"),
+        (ANYTLS_PORT, "ANYTLS_PORT"),
+        (SERVER_PORT, "SERVER_PORT")
+    ):
         port = get_env_port(value, name)
         if port is not None:
             logger.info("外部监听端口：%s（来源：%s）", port, name)
             return port
-    raise RuntimeError("未检测到监听端口，请配置 PORT、ANYTLS_PORT 或 SERVER_PORT。")
+    # 2. 没有配置环境变量，自动申请空闲端口
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((LISTEN_HOST, 0))
+            port = sock.getsockname()[1]
+        logger.warning("未检测到环境变量端口，自动分配空闲端口：%s", port)
+        logger.warning("注意：自动分配的端口不一定被云平台映射到公网。")
+        return port
+    except OSError as exc:
+        raise RuntimeError(f"自动获取空闲端口失败：{exc}") from exc
 def ensure_password():
     global PASSWORD
     if not PASSWORD:
