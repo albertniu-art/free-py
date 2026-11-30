@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 # ============================================================
 # ---------- 密码配置 ----------
 # 留空：自动生成随机密码
-PASSWORD = ""
+PASSWORD = "082d63eaa073446082dbe817316df27c"
 # ---------- 连接模式 ----------
 # ip：纯 IP 模式
 ANYTLS_MODE = "ip"
@@ -37,7 +37,7 @@ DOMAIN = ""
 SNI = "docs.microsoft.com"
 # ---------- caddy日志级别 ----------
 # DEBUG、INFO、WARN、ERROR ，可以设置默认INFO
-CADDY_LOG_LEVEL = "WARN"
+CADDY_LOG_LEVEL = "ERROR"
 
 # ============================================================
 ANYTLS_MODE = os.getenv("ANYTLS_MODE", ANYTLS_MODE).strip().lower()
@@ -337,6 +337,7 @@ def generate_caddyfile(listen_port):
     password_token = json.dumps(ensure_password(), ensure_ascii=False)
     sni_token = json.dumps(SNI, ensure_ascii=False)
     content = f'''{{
+    skip_install_trust
     {log_config}
     servers :{listen_port} {{
         listener_wrappers {{
