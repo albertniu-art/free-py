@@ -501,48 +501,42 @@ def supervise_caddy():
             time.sleep(0.5)
         delay = min(delay * 2, MAX_RESTART_DELAY)
 
-
 def main():
     global PASSWORD
-
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
-
     logger.info("=" * 60)
     logger.info("AnyTLS 多协议管理服务正在启动")
-
     if not PASSWORD:
         PASSWORD = secrets.token_urlsafe(24)
         logger.info("未设置 AnyTLS 密码，已自动生成随机密码")
     validate_password(PASSWORD)
-
-if ANYTLS_MODE == "domain":
-    # 域名模式：必须提供域名和对应的 TLS 证书
-    if not DOMAIN:
-        raise RuntimeError("域名模式必须设置 DOMAIN")
-    write_b64_secret("TLS_CERT_B64", CERT_DIR / "fullchain.pem")
-    write_b64_secret("TLS_KEY_B64", CERT_DIR / "privkey.pem")
-elif ANYTLS_MODE == "ip":
-    # IP 模式：不强制要求 DOMAIN
-    # 但不能直接假设 TLS 服务不需要证书
-    logger.info("当前为 IP 模式，不强制要求 DOMAIN")
-else:
-    raise RuntimeError("ANYTLS_MODE 只能设置为 ip 或 domain")
-
+    # ===== 备注：按连接模式检查证书 =====
+    if ANYTLS_MODE == "domain":
+        if not DOMAIN:
+            raise RuntimeError("域名模式必须设置 DOMAIN")
+        write_b64_secret("TLS_CERT_B64", CERT_DIR / "fullchain.pem")
+        write_b64_secret("TLS_KEY_B64", CERT_DIR / "privkey.pem")
+    elif ANYTLS_MODE == "ip":
+        logger.info("当前为 IP 模式，不强制要求 DOMAIN")
+    else:
+        raise RuntimeError("ANYTLS_MODE 只能设置为 ip 或 domain")
+    # ===== 备注：初始化端口和公网地址 =====
     port = get_listen_port()
     ipv4, ipv6 = detect_public_ips()
     server_host, ipv4, ipv6 = configure_server_address(ipv4, ipv6)
-
+    # ===== 备注：生成配置并启动网站 =====
     write_caddy_environment(port)
     generate_configs(port, server_host, ipv4, ipv6)
     start_web_server()
     print_connection_info(port, server_host, ipv4, ipv6)
-
+    # ===== 备注：保持 Caddy 长期运行 =====
     try:
         supervise_caddy()
     finally:
         stop_all()
         logger.info("管理服务已停止")
+
 
 
 if __name__ == "__main__":
