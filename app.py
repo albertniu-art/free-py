@@ -26,11 +26,12 @@ from urllib.parse import urlparse
 # ============================================================
 # v2.0版本支持http页面与 ANYTLS 协议
 # ============================================================
+# ============================================================
 # 0. 用户配置区：所有需要修改的参数集中在这里
 # ============================================================
 # ---------- 密码配置 ----------
 # 启用 AnyTLS 时，留空会生成本次运行的随机密码。
-PASSWORD = "082d63eaa07817316df27c"
+PASSWORD = ""
 # ---------- 部署模式 ----------
 # wispbyte：面板主端口同时接收 HTTP 网页回源、HTTPS 和 AnyTLS。
 # direct：Caddy 在同一个公网 TCP 端口提供 HTTPS 网页和 AnyTLS。
@@ -40,9 +41,9 @@ DEPLOYMENT = os.getenv("DEPLOYMENT", "wispbyte").strip().lower()
 ANYTLS_MODE = "ip"
 # ---------- 域名 + SNI 模式 ----------
 # domain：域名 + SNI 模式
-DOMAIN = ""
-# SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 anytls.local 或 docs.microsoft.com 作为 SNI。
-SNI = "docs.microsoft.com"
+DOMAIN = "mybota.freesrv.com"
+# SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 anytls.local 作为 SNI。
+SNI = ""
 # ---------- 服务器端口+公网端口 ----------
 # PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
 PORT = ""
@@ -746,6 +747,7 @@ def main():
         stop_all()
 if __name__ == "__main__":
     main()
+
 
 
 
