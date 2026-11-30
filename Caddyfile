@@ -2,7 +2,7 @@
     servers :{$LISTEN_PORT} {
         listener_wrappers {
             anytls {
-                # The same SNI is used by the website and AnyTLS client.
+                # 备注：网站和 AnyTLS 客户端使用相同的 SNI
                 sni {$ANYTLS_SNI}
                 user default {$ANYTLS_PASSWORD}
                 fallback true
@@ -12,18 +12,16 @@
 }
 
 {$DOMAIN}:{$LISTEN_PORT} {
-    tls {$TLS_CERT_FILE} {$TLS_KEY_FILE}
-
+    # 备注：由 Caddy 内部 CA 自动签发证书
+    tls internal
     @py path /py /py/*
     handle @py {
         reverse_proxy 127.0.0.1:{$WEB_PORT}
     }
-
     @status path /api/status
     handle @status {
         reverse_proxy 127.0.0.1:{$WEB_PORT}
     }
-
     handle {
         reverse_proxy 127.0.0.1:{$WEB_PORT}
     }
