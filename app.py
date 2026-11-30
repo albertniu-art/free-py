@@ -51,7 +51,7 @@ SERVER_HOST = ""                    # 服务器地址：留空时自动获取公
 PUBLIC_SERVER_HOST = ""             # 公网服务器地址覆盖：可填写 Koyeb TCP Proxy 分配的公网域名
 PUBLIC_SERVER_PORT = ""             # 公网端口覆盖：可填写 Koyeb TCP Proxy 分配的公网端口
 ANYTLS_PORT = ""                    # AnyTLS 监听端口：留空时依次检查 SERVER_PORT、PORT，最后自动分配
-PASSWORD = "JJjsjdhi9YUhw9472013hhfj092074"                       # AnyTLS 连接密码：留空时自动生成高强度随机密码
+PASSWORD = "JJjsjdhi9HGUd5Kdl3hhfj092074"                       # AnyTLS 连接密码：留空时自动生成高强度随机密码
 SNI = ""                             # TLS SNI 域名：留空时自动使用 DOMAIN
 # 域名与监听配置
 DOMAIN = ""                          # 网站域名：同端口 HTTPS + AnyTLS 共存必填，需配置有效 TLS 证书
@@ -545,4 +545,3 @@ if __name__ == "__main__":
     except Exception as exc:
         logger.exception("Startup failed: %s", exc)
         sys.exit(1)
-
