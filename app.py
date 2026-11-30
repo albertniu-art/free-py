@@ -51,7 +51,7 @@ SERVER_HOST = ""                    # 服务器地址：留空时自动获取公
 PUBLIC_SERVER_HOST = ""             # 公网服务器地址覆盖：可填写 Koyeb TCP Proxy 分配的公网域名
 PUBLIC_SERVER_PORT = ""             # 公网端口覆盖：可填写 Koyeb TCP Proxy 分配的公网端口
 ANYTLS_PORT = ""                    # AnyTLS 监听端口：留空时依次检查 SERVER_PORT、PORT，最后自动分配
-PASSWORD = ""                       # AnyTLS 连接密码：留空时自动生成高强度随机密码
+PASSWORD = "JJjsjdhi9YUhw9472013hhfj092074"                       # AnyTLS 连接密码：留空时自动生成高强度随机密码
 SNI = ""                             # TLS SNI 域名：留空时自动使用 DOMAIN
 # 域名与监听配置
 DOMAIN = ""                          # 网站域名：同端口 HTTPS + AnyTLS 共存必填，需配置有效 TLS 证书
@@ -516,12 +516,18 @@ def main():
         logger.info("未设置 AnyTLS 密码，已自动生成随机密码")
     validate_password(PASSWORD)
 
+if ANYTLS_MODE == "domain":
+    # 域名模式：必须提供域名和对应的 TLS 证书
     if not DOMAIN:
-        raise RuntimeError("请设置 DOMAIN，并确保该域名包含在 TLS 证书中")
-
-    # TLS 证书通过环境变量注入；不要将私钥写入 Docker 镜像。
+        raise RuntimeError("域名模式必须设置 DOMAIN")
     write_b64_secret("TLS_CERT_B64", CERT_DIR / "fullchain.pem")
     write_b64_secret("TLS_KEY_B64", CERT_DIR / "privkey.pem")
+elif ANYTLS_MODE == "ip":
+    # IP 模式：不强制要求 DOMAIN
+    # 但不能直接假设 TLS 服务不需要证书
+    logger.info("当前为 IP 模式，不强制要求 DOMAIN")
+else:
+    raise RuntimeError("ANYTLS_MODE 只能设置为 ip 或 domain")
 
     port = get_listen_port()
     ipv4, ipv6 = detect_public_ips()
