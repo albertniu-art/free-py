@@ -1,525 +1,692 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-AnyTLS + Website single-port manager
-- One TCP listener: Caddy + caddy-anytls listener wrapper
-- HTTPS website: /
-- Python endpoint: /py
-- Status endpoint: /api/status
-- Supports IPv4/IPv6 bind, automatic public IP detection, domain/IP server address
-- Port priority: ANYTLS_PORT > SERVER_PORT > PORT > auto
-- No root, systemd, pip or apt required
-
-Required for shared HTTPS + AnyTLS listener:
-  TLS_CERT_B64      Base64 PEM fullchain certificate
-  TLS_KEY_B64       Base64 PEM private key
-  ANYTLS_SNI        Certificate hostname; required in IP mode
-
-Optional:
-  ANYTLS_MODE=ip|domain          default ip
-  DOMAIN            Required only in domain mode; defaults to ANYTLS_SNI for SNI
-  ANYTLS_PASSWORD   Optional; auto-generated if empty
-  ANYTLS_SERVER     Explicit server address (IP or domain)
-  ANYTLS_SNI        Defaults to DOMAIN in domain mode
-  ANYTLS_PORT / SERVER_PORT / PORT
-  LISTEN_HOST=0.0.0.0
-"""
-
-import base64
-import ipaddress
-import json
-import logging
 import os
-import re
-import secrets
-import signal
-import socket
-import subprocess
 import sys
-import threading
+import json
 import time
+import socket
+import secrets
+import logging
+import signal
+import subprocess
+import threading
 import urllib.request
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
-
-# ============================================================
-# 连接模式配置
-# ============================================================
-ANYTLS_MODE = "ip"                  # 连接模式：ip = IP 地址模式；domain = 域名模式
-SERVER_HOST = ""                    # 服务器地址：留空时自动获取公网 IP；也可以手动填写 IP 或域名
-PUBLIC_SERVER_HOST = ""             # 公网服务器地址覆盖：可填写 Koyeb TCP Proxy 分配的公网域名
-PUBLIC_SERVER_PORT = ""             # 公网端口覆盖：可填写 Koyeb TCP Proxy 分配的公网端口
-ANYTLS_PORT = ""                    # AnyTLS 监听端口：留空时依次检查 SERVER_PORT、PORT，最后自动分配
-PASSWORD = "03e179bff5424bfc90cb456edbb92c11"                       # AnyTLS 密码：优先读取 ANYTLS_PASSWORD，未设置时自动生成
-SNI = "docs.microsoft.com"                             # TLS SNI：填写证书覆盖的域名；IP 模式也需要
-# 域名与监听配置
-DOMAIN = ""                          # 域名模式必填；IP 模式可留空，但仍需 ANYTLS_SNI 和 TLS 证书
-LISTEN_HOST = "0.0.0.0"             # 服务监听地址：0.0.0.0 表示监听所有 IPv4 网卡
-WEB_HOST = "127.0.0.1"              # Python 网站服务监听地址：127.0.0.1 表示仅允许本机访问
-WEB_PORT = 8080                      # Python 网站服务内部端口：用于处理 HTML 页面、/py 和 API 请求
-
-RESTART_DELAY = 5
-MAX_RESTART_DELAY = 60
-HTTP_TIMEOUT = 8
-PUBLIC_IPV4_URL = "https://api.ipify.org"
-PUBLIC_IPV6_URL = "https://api6.ipify.org"
-USER_AGENT = "AnyTLS-Multiplex-Manager/3.0"
-
+# ==================== 路径配置 ====================
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "anytls"
-CERT_DIR = Path(os.getenv("CERT_DIR", str(BASE_DIR / "certs")))
-CADDYFILE = BASE_DIR / "Caddyfile"
-CONFIG_FILE = DATA_DIR / "config.json"
-MIHOMO_FILE = DATA_DIR / "mihomo.yaml"
-LOG_FILE = DATA_DIR / "manager.log"
-
-# ============================================================
-# 第 2/5 部分 — 环境变量、日志与基础工具
-# ============================================================
-
-ANYTLS_MODE = os.getenv("ANYTLS_MODE", ANYTLS_MODE).strip().lower()
-SERVER_HOST = os.getenv("ANYTLS_SERVER", SERVER_HOST).strip()
-PUBLIC_SERVER_HOST = os.getenv("ANYTLS_PUBLIC_SERVER", PUBLIC_SERVER_HOST).strip()
-PUBLIC_SERVER_PORT = os.getenv("ANYTLS_PUBLIC_PORT", PUBLIC_SERVER_PORT).strip()
-DOMAIN = os.getenv("DOMAIN", DOMAIN).strip()
-SNI = os.getenv("ANYTLS_SNI", SNI).strip() or DOMAIN
-LISTEN_HOST = os.getenv("LISTEN_HOST", LISTEN_HOST).strip()
-WEB_HOST = os.getenv("WEB_HOST", WEB_HOST).strip()
-WEB_PORT = int(os.getenv("WEB_PORT", str(WEB_PORT)))
-PASSWORD = os.getenv("ANYTLS_PASSWORD", "").strip() or PASSWORD.strip()
-
-for name in ("ANYTLS_PORT", "SERVER_PORT", "PORT"):
-    if os.getenv(name, "").strip():
-        # Keep priority handling in get_listen_port(); do not overwrite config.
-        pass
-
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-CERT_DIR.mkdir(parents=True, exist_ok=True)
-
+# 保留原有目录结构，同时支持环境变量自定义
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "anytls"))).expanduser()
+CERT_DIR = Path(os.getenv("CERT_DIR", str(BASE_DIR / "certs"))).expanduser()
+CADDYFILE = Path(os.getenv("CADDYFILE", str(BASE_DIR / "Caddyfile"))).expanduser()
+CONFIG_FILE = Path(os.getenv("CONFIG_FILE", str(DATA_DIR / "config.json"))).expanduser()
+MIHOMO_FILE = Path(os.getenv("MIHOMO_FILE", str(DATA_DIR / "mihomo.yaml"))).expanduser()
+LOG_FILE = Path(os.getenv("LOG_FILE", str(DATA_DIR / "app.log"))).expanduser()
+# Caddy 默认使用项目目录下的 .local/bin/caddy
+# 兼容原来通过 CADDY_BIN 自定义二进制路径的方式
+CADDY_BIN = Path(os.getenv("CADDY_BIN", str(BASE_DIR / ".local" / "bin" / "caddy"))).expanduser()
+# Caddy 内部数据目录，保存 internal CA 等数据
+CADDY_DATA_DIR = Path(os.getenv("CADDY_DATA_DIR", str(DATA_DIR / "caddy"))).expanduser()
+CADDY_CONFIG_DIR = Path(os.getenv("CADDY_CONFIG_DIR", str(DATA_DIR / "caddy-config"))).expanduser()
+# 相对路径统一以项目目录为基准
+def resolve_path(path):
+    path = Path(path)
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return path.resolve()
+DATA_DIR = resolve_path(DATA_DIR)
+CERT_DIR = resolve_path(CERT_DIR)
+CADDYFILE = resolve_path(CADDYFILE)
+CONFIG_FILE = resolve_path(CONFIG_FILE)
+MIHOMO_FILE = resolve_path(MIHOMO_FILE)
+LOG_FILE = resolve_path(LOG_FILE)
+CADDY_BIN = resolve_path(CADDY_BIN)
+CADDY_DATA_DIR = resolve_path(CADDY_DATA_DIR)
+CADDY_CONFIG_DIR = resolve_path(CADDY_CONFIG_DIR)
+for directory in (DATA_DIR, CERT_DIR, CADDY_DATA_DIR, CADDY_CONFIG_DIR, CADDY_BIN.parent):
+    directory.mkdir(parents=True, exist_ok=True)
+# ==================== 环境变量配置 ====================
+# 保留原有环境变量名称和读取方式
+ANYTLS_MODE = os.getenv("ANYTLS_MODE", "ip").strip().lower()
+SERVER_HOST = os.getenv("SERVER_HOST", "").strip()
+PUBLIC_SERVER_HOST = os.getenv("PUBLIC_SERVER_HOST", "").strip()
+PUBLIC_SERVER_PORT = os.getenv("PUBLIC_SERVER_PORT", "").strip()
+ANYTLS_PORT = os.getenv("ANYTLS_PORT", "").strip()
+SERVER_PORT = os.getenv("SERVER_PORT", "").strip()
+# 平台注入端口，优先级高于原来的自定义端口
+PLATFORM_PORT = os.getenv("PORT", "").strip()
+# 监听地址
+LISTEN_HOST = os.getenv("LISTEN_HOST", "0.0.0.0").strip()
+WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1").strip()
+WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
+# SNI 兼容原来的 SNI，同时支持 ANYTLS_SNI
+SNI = os.getenv("SNI", os.getenv("ANYTLS_SNI", "")).strip()
+DOMAIN = os.getenv("DOMAIN", "").strip()
+# 密码兼容 ANYTLS_PASSWORD 和旧 PASSWORD 环境变量
+PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", "")).strip()
+# Mihomo 自签名证书验证选项
+MIHOMO_SKIP_CERT_VERIFY = os.getenv(
+    "MIHOMO_SKIP_CERT_VERIFY",
+    "true"
+).strip().lower() in ("1", "true", "yes", "on")
+# ==================== 日志配置 ====================
+LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
-    level=logging.INFO,
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-    ],
+        logging.FileHandler(LOG_FILE, encoding="utf-8")
+    ]
 )
-logger = logging.getLogger("AnyTLS-多协议入口")
-
-shutdown_requested = False
-children = []
+logger = logging.getLogger("anytls-app")
+# ==================== 全局运行状态 ====================
+caddy_process = None
 web_server = None
 web_thread = None
-
-
-def http_text(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
-        return response.read().decode("utf-8").strip()
-
-
-def valid_port(value, variable_name):
+shutdown_event = threading.Event()
+# ==================== 基础工具函数 ====================
+def get_env_port(value, name):
+    """读取并验证端口环境变量。"""
+    if not value:
+        return None
     try:
         port = int(value)
     except (TypeError, ValueError):
-        raise RuntimeError(f"环境变量 {variable_name} 设置的端口无效：{value}")
+        raise ValueError(f"环境变量 {name} 不是有效端口：{value}")
     if not 1 <= port <= 65535:
-        raise RuntimeError(f"环境变量 {variable_name} 的端口超出有效范围（1-65535）：{port}")
+        raise ValueError(f"环境变量 {name} 端口超出范围：{port}")
     return port
-
-
 def get_listen_port():
-    # 保持原有端口优先级：ANYTLS_PORT > SERVER_PORT > PORT。
-    candidates = [
-        ("ANYTLS_PORT", os.getenv("ANYTLS_PORT", "").strip() or ANYTLS_PORT),
-        ("SERVER_PORT", os.getenv("SERVER_PORT", "").strip()),
-        ("PORT", os.getenv("PORT", "").strip()),
-    ]
-    for name, value in candidates:
-        if value:
-            port = valid_port(value, name)
-            logger.info("使用环境变量 %s 指定监听端口：%s", name, port)
+    """获取外部监听端口，优先使用平台注入的 PORT。"""
+    candidates = (
+        (PLATFORM_PORT, "PORT"),
+        (ANYTLS_PORT, "ANYTLS_PORT"),
+        (SERVER_PORT, "SERVER_PORT")
+    )
+    for value, name in candidates:
+        port = get_env_port(value, name)
+        if port is not None:
+            logger.info("外部监听端口：%s（来源：%s）", port, name)
             return port
-
-    # 优先向操作系统申请一个可用的 IPv4/IPv6 双栈 TCP 端口。
-    sock = None
-    try:
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        sock.bind(("::", 0))
-        port = sock.getsockname()[1]
-        logger.info("已自动分配 IPv4/IPv6 双栈候选端口：%s", port)
-        return port
-    except OSError:
-        pass
-    finally:
-        if sock:
-            sock.close()
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock4:
-        sock4.bind((LISTEN_HOST, 0))
-        port = sock4.getsockname()[1]
-    logger.warning("IPv6 端口分配不可用，改用 IPv4 候选端口：%s", port)
-    return port
-
-
-def detect_public_ips():
-    ipv4 = ""
-    ipv6 = ""
-    try:
-        ipv4 = http_text(PUBLIC_IPV4_URL)
-        ipaddress.IPv4Address(ipv4)
-    except Exception as exc:
-        logger.warning("公网 IPv4 地址获取失败：%s", exc)
-        ipv4 = ""
-
-    try:
-        ipv6 = http_text(PUBLIC_IPV6_URL)
-        ipaddress.IPv6Address(ipv6)
-    except Exception as exc:
-        logger.info("未获取到可用的公网 IPv6 地址：%s", exc)
-        ipv6 = ""
-
-    return ipv4, ipv6
-
-
-def validate_password(password):
-    # Keep Caddyfile token substitution safe and predictable.
-    if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", password):
-        raise RuntimeError(
-            "AnyTLS 密码长度必须为 8-128 位，且只能包含英文字母、数字、下划线或连字符"
-        )
-
-
-def write_b64_secret(env_name, target):
-    value = os.getenv(env_name, "").strip()
-    if not value:
-        raise RuntimeError(f"缺少必要的环境变量：{env_name}")
-    try:
-        data = base64.b64decode(value, validate=True)
-    except Exception as exc:
-        raise RuntimeError(f"环境变量 {env_name} 不是有效的 Base64 编码") from exc
-    if not data:
-        raise RuntimeError(f"环境变量 {env_name} 解码后内容为空")
-    path = Path(target)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    path.chmod(0o600)
-
-
-# ============================================================
-# 第 3/5 部分 — Python 网站服务（/ 和 /py）
-# ============================================================
-
-class WebHandler(BaseHTTPRequestHandler):
-    server_version = "MultiplexWeb/1.0"
-
-    def send_json(self, status, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def send_html(self, status, html):
-        body = html.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        path = urlparse(self.path).path
-
-        if path == "/":
-            return self.send_html(200, """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AnyTLS Service</title>
-<style>
-body{font:16px system-ui,sans-serif;max-width:760px;margin:12vh auto;padding:24px;line-height:1.7}
-code{background:#f1f3f5;padding:3px 7px;border-radius:5px}
-</style></head><body>
-<h1>服务运行正常</h1>
-<p>网站与 AnyTLS 共用同一个 TCP/TLS 入口。</p>
-<ul><li>首页：<code>/</code></li><li>Python：<code>/py</code></li>
-<li>状态：<code>/api/status</code></li></ul></body></html>""")
-
-        if path == "/py" or path.startswith("/py/"):
-            return self.send_json(200, {
-                "service": "python",
-                "status": "ok",
-                "path": path,
-                "time": datetime.now().isoformat(),
-            })
-
-        if path == "/api/status":
-            return self.send_json(200, {
-                "status": "ok",
-                "service": "anytls-website-multiplexer",
-                "time": datetime.now().isoformat(),
-            })
-
-        return self.send_json(404, {"error": "Not Found", "path": path})
-
-    def log_message(self, fmt, *args):
-        logger.info("[网页请求] " + fmt, *args)
-
-
-class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-
-def start_web_server():
-    global web_server, web_thread
-    web_server = ReusableThreadingHTTPServer((WEB_HOST, WEB_PORT), WebHandler)
-    web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
-    web_thread.start()
-    logger.info("Python 网站服务已启动，监听地址：%s:%s", WEB_HOST, WEB_PORT)
-
-
-# ============================================================
-# 第 4/5 部分 — Caddy 配置、Mihomo 配置与连接信息
-# ============================================================
-
-def configure_server_address(ipv4, ipv6):
-    # ===== 备注：域名模式用 DOMAIN 作为连接地址；IP 模式用公网 IP =====
-    mode = ANYTLS_MODE
-    if mode not in ("ip", "domain"):
-        raise RuntimeError("ANYTLS_MODE 必须设置为 ip 或 domain")
+    raise RuntimeError(
+        "未检测到外部监听端口，请配置 PORT、ANYTLS_PORT 或 SERVER_PORT。"
+    )
+def get_caddy_binary():
+    """获取 Caddy 二进制文件路径。"""
+    return CADDY_BIN
+def ensure_password():
+    """读取自定义密码，没有配置时自动生成随机密码。"""
+    global PASSWORD
+    if not PASSWORD:
+        PASSWORD = secrets.token_hex(16)
+        logger.warning("未设置 ANYTLS_PASSWORD，已自动生成随机密码。")
+    if len(PASSWORD) < 8:
+        raise ValueError("AnyTLS 密码长度不能少于 8 个字符。")
+    return PASSWORD
+def ensure_host_config():
+    """检查运行模式、SNI 和域名配置。"""
+    global DOMAIN
+    if ANYTLS_MODE not in ("ip", "domain"):
+        raise ValueError("ANYTLS_MODE 仅支持 ip 或 domain。")
     if not SNI:
-        raise RuntimeError(
-            "必须设置 ANYTLS_SNI。IP 连接模式也需要 TLS SNI，"
-            "请填写证书所对应的域名。"
+        raise ValueError(
+            "缺少 SNI 配置，请设置 SNI 或 ANYTLS_SNI，"
+            "并使用自己控制的域名。"
         )
-    if mode == "domain" and not DOMAIN:
-        raise RuntimeError("域名模式必须设置 DOMAIN")
-    if SERVER_HOST:
-        server_host = SERVER_HOST
-    elif mode == "domain":
-        server_host = DOMAIN
-    else:
-        server_host = ipv4 or ipv6
-        if not server_host:
-            raise RuntimeError("无法自动获取公网 IPv4 或 IPv6 地址，请设置 ANYTLS_SERVER")
-    return server_host, ipv4, ipv6
-
-
-def write_caddy_environment(port):
-    # 备注：Caddyfile 从当前进程环境变量读取监听端口、SNI 和证书路径。
-    os.environ["LISTEN_PORT"] = str(port)
+    if not DOMAIN:
+        DOMAIN = SNI
+    return DOMAIN
+def check_local_port(port, host="127.0.0.1"):
+    """检查本地端口是否已被占用。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(1)
+        return sock.connect_ex((host, int(port))) == 0
+    finally:
+        sock.close()
+def write_json(path, data):
+    """安全写入 JSON 文件。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with temporary_path.open("w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+    temporary_path.replace(path)
+def get_public_ip():
+    """尝试获取当前容器的公网 IPv4 地址。"""
+    urls = (
+        "https://api.ipify.org",
+        "https://ipv4.icanhazip.com",
+        "https://ifconfig.me/ip"
+    )
+    for url in urls:
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                result = response.read().decode("utf-8").strip()
+            socket.inet_aton(result)
+            return result
+        except Exception as exc:
+            logger.debug("获取公网 IP 失败（%s）：%s", url, exc)
+    return ""
+# ==================== Caddy 环境变量 ====================
+def write_caddy_environment(listen_port):
+    """向 Caddy 注入运行环境变量。"""
+    os.environ["LISTEN_HOST"] = LISTEN_HOST
+    os.environ["LISTEN_PORT"] = str(listen_port)
+    os.environ["WEB_HOST"] = WEB_HOST
     os.environ["WEB_PORT"] = str(WEB_PORT)
     os.environ["DOMAIN"] = DOMAIN
     os.environ["ANYTLS_SNI"] = SNI
-    os.environ["ANYTLS_PASSWORD"] = PASSWORD
-    os.environ["TLS_CERT_FILE"] = str(CERT_DIR / "fullchain.pem")
-    os.environ["TLS_KEY_FILE"] = str(CERT_DIR / "privkey.pem")
-
-    if not CADDYFILE.is_file():
-        raise RuntimeError(f"未找到 Caddy 配置文件：{CADDYFILE}")
-
-
-def generate_configs(port, server_host, ipv4, ipv6):
-    public_host = PUBLIC_SERVER_HOST or server_host
-    public_port = valid_port(PUBLIC_SERVER_PORT, "ANYTLS_PUBLIC_PORT") if PUBLIC_SERVER_PORT else port
-    config = {
-        "mode": ANYTLS_MODE,
-        "server": public_host,
-        "server_port": public_port,
-        "container_server": server_host,
-        "server_ipv4": ipv4,
-        "server_ipv6": ipv6,
-        "domain": DOMAIN,
-        "sni": SNI,
-        "listen": LISTEN_HOST,
-        "port": port,
-        "password": PASSWORD,
-        "created_at": datetime.now().isoformat(),
-        "note": "如果使用 Koyeb TCP Proxy，请使用平台分配的公网代理域名和公网代理端口进行连接。",
+    os.environ["ANYTLS_PASSWORD"] = ensure_password()
+    os.environ["XDG_DATA_HOME"] = str(CADDY_DATA_DIR)
+    os.environ["XDG_CONFIG_HOME"] = str(CADDY_CONFIG_DIR)
+    logger.info("Caddy 环境变量已配置。")
+# ==================== Caddyfile 自动生成 ====================
+def generate_caddyfile(listen_port):
+    """自动生成支持 AnyTLS 和 HTTPS 回落的 Caddyfile。"""
+    write_caddy_environment(listen_port)
+    caddyfile_content = r'''
+{
+    servers :{$LISTEN_PORT} {
+        listener_wrappers {
+            anytls {
+                sni {$ANYTLS_SNI}
+                user default {$ANYTLS_PASSWORD}
+                fallback true
+            }
+        }
     }
-    CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    CONFIG_FILE.chmod(0o600)
-
-    # ===== 备注：生成 Mihomo YAML 配置 =====\n    # 不依赖 PyYAML，直接生成兼容 YAML 格式的配置。
-    lines = [
-        "proxies:",
-        "  - name: AnyTLS-Multiplex",
-        "    type: anytls",
-        f"    server: {json.dumps(public_host, ensure_ascii=False)}",
-        f"    port: {public_port}",
-        f"    password: {json.dumps(PASSWORD)}",
-        f"    sni: {json.dumps(SNI)}",
-        "    udp: true",
-        "    skip-cert-verify: false",
+}
+{$DOMAIN}:{$LISTEN_PORT} {
+    tls internal
+    @py path /py /py/*
+    handle @py {
+        reverse_proxy {$WEB_HOST}:{$WEB_PORT}
+    }
+    @status path /api/status
+    handle @status {
+        reverse_proxy {$WEB_HOST}:{$WEB_PORT}
+    }
+    handle {
+        reverse_proxy {$WEB_HOST}:{$WEB_PORT}
+    }
+}
+'''.strip() + "\n"
+    CADDYFILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = CADDYFILE.with_suffix(CADDYFILE.suffix + ".tmp")
+    temporary_file.write_text(caddyfile_content, encoding="utf-8")
+    temporary_file.replace(CADDYFILE)
+    logger.info("Caddyfile 已生成：%s", CADDYFILE)
+    return CADDYFILE
+# ==================== 服务器地址处理 ====================
+def get_server_host():
+    """获取客户端使用的服务器地址。"""
+    if PUBLIC_SERVER_HOST:
+        return PUBLIC_SERVER_HOST
+    if SERVER_HOST:
+        return SERVER_HOST
+    public_ip = get_public_ip()
+    if public_ip:
+        return public_ip
+    return DOMAIN
+def get_server_port(listen_port):
+    """获取客户端连接端口，支持公网端口映射。"""
+    if PUBLIC_SERVER_PORT:
+        return get_env_port(PUBLIC_SERVER_PORT, "PUBLIC_SERVER_PORT")
+    return listen_port
+def get_connection_info(listen_port):
+    """整理 AnyTLS 客户端连接参数。"""
+    host = get_server_host()
+    port = get_server_port(listen_port)
+    return {
+        "server": host,
+        "port": port,
+        "password": ensure_password(),
+        "sni": SNI,
+        "domain": DOMAIN,
+        "mode": ANYTLS_MODE
+    }
+# ==================== Caddy 配置检查 ====================
+def check_caddyfile():
+    """检查 Caddyfile 是否存在且内容非空。"""
+    if not CADDYFILE.exists():
+        raise FileNotFoundError(f"Caddyfile 不存在：{CADDYFILE}")
+    if CADDYFILE.stat().st_size == 0:
+        raise RuntimeError("Caddyfile 内容为空。")
+    return True
+def check_caddy_binary():
+    """检查 Caddy 二进制文件是否存在及可执行。"""
+    caddy_bin = get_caddy_binary()
+    if not caddy_bin.exists():
+        raise FileNotFoundError(
+            f"Caddy 二进制文件不存在：{caddy_bin}\n"
+            "请将带有 caddy-anytls listener wrapper 插件的 Caddy "
+            "放入 .local/bin/caddy，或通过 CADDY_BIN 指定路径。"
+        )
+    if not caddy_bin.is_file():
+        raise RuntimeError(f"Caddy 路径不是文件：{caddy_bin}")
+    if not os.access(caddy_bin, os.X_OK):
+        try:
+            caddy_bin.chmod(caddy_bin.stat().st_mode | 0o111)
+        except OSError as exc:
+            raise PermissionError(
+                f"Caddy 文件没有执行权限，且无法修改权限：{caddy_bin}"
+            ) from exc
+    if not os.access(caddy_bin, os.X_OK):
+        raise PermissionError(f"Caddy 文件不可执行：{caddy_bin}")
+    return caddy_bin
+# ==================== Caddy 配置验证 ====================
+def validate_caddyfile():
+    """调用 Caddy validate 验证配置文件。"""
+    caddy_bin = check_caddy_binary()
+    check_caddyfile()
+    command = [
+        str(caddy_bin),
+        "validate",
+        "--config",
+        str(CADDYFILE),
+        "--adapter",
+        "caddyfile"
     ]
-    MIHOMO_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    MIHOMO_FILE.chmod(0o600)
-
-
-def print_connection_info(port, server_host, ipv4, ipv6):
-    print("\n" + "=" * 64)
-    print("             AnyTLS + 网站多协议入口管理器")
-    print("=" * 64)
-    print(f"模式：{ANYTLS_MODE}")
-    print(f"容器检测到的连接地址：{server_host}")
-    print(f"客户端公网地址：{PUBLIC_SERVER_HOST or server_host}")
-    print(f"客户端公网端口：{PUBLIC_SERVER_PORT or port}")
-    print(f"公网 IPv4：{ipv4 or '不可用'}")
-    print(f"公网 IPv6：{ipv6 or '不可用'}")
-    print(f"网站域名：{DOMAIN}")
-    print(f"AnyTLS SNI：{SNI}")
-    print(f"容器监听：{LISTEN_HOST}:{port}")
-    print(f"Python 内部端口：{WEB_HOST}:{WEB_PORT}")
-    print("AnyTLS 密码：已设置（为安全起见不在日志中显示）")
-    print("-" * 64)
-    print(f"Mihomo 配置：{MIHOMO_FILE}")
-    print(f"服务端配置：{CONFIG_FILE}")
-    print(f"运行日志：{LOG_FILE}")
-    print("=" * 64)
-    print("网站路径：/  |  /py  |  /api/status")
-    print("说明：Koyeb TCP Proxy 的公网主机名和端口由平台分配；请设置 ANYTLS_PUBLIC_SERVER / ANYTLS_PUBLIC_PORT。")
-    print("说明：容器支持 IPv4/IPv6 双栈监听，不代表部署平台一定提供公网 IPv6。")
-    print()
-
-
-# ============================================================
-# 第 5/5 部分 — 进程监控与主程序
-# ============================================================
-
-def stop_all(*_):
-    global shutdown_requested
-    shutdown_requested = True
-    logger.warning("收到停止服务请求")
-
-    if web_server:
+    try:
+        result = subprocess.run(
+            command,
+            cwd=str(BASE_DIR),
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+    except PermissionError as exc:
+        raise RuntimeError(
+            "系统禁止执行 Caddy 二进制文件。"
+            "即使文件具有执行权限，也可能受到容器 noexec 或安全策略限制。"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Caddy 配置验证超时。") from exc
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout or "没有返回错误详情").strip()
+        raise RuntimeError(f"Caddy 配置验证失败：\n{details}")
+    logger.info("Caddy 配置验证通过。")
+    return True
+# ==================== Web 页面处理 ====================
+class WebHandler(BaseHTTPRequestHandler):
+    """处理 Web 首页、Python 页面和状态接口。"""
+    def log_message(self, format_string, *args):
+        logger.info("Web: " + format_string, *args)
+    def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(content)
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/status":
+            self.handle_status()
+            return
+        if path in ("/py", "/py/"):
+            self.handle_python_page()
+            return
+        if path == "/":
+            self.handle_index()
+            return
+        self.send_response_content(404, "404 Not Found", "text/plain; charset=utf-8")
+    def handle_index(self):
+        """Web 首页。"""
+        html = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AnyTLS 服务</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:760px;margin:50px auto;padding:20px;line-height:1.7;color:#333}
+.card{padding:24px;border:1px solid #ddd;border-radius:12px}
+a{color:#1677ff;text-decoration:none}
+.status{color:green;font-weight:bold}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>AnyTLS 服务运行中</h2>
+<p class="status">服务状态：正常</p>
+<p>AnyTLS 服务端已经启动。</p>
+<p><a href="/py">Python 服务页面</a></p>
+<p><a href="/api/status">查看 API 状态</a></p>
+</div>
+</body>
+</html>"""
+        self.send_response_content(200, html)
+    def handle_python_page(self):
+        """Python 服务展示页面。"""
+        html = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Python 服务</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:760px;margin:50px auto;padding:20px;line-height:1.7;color:#333}
+.card{padding:24px;border:1px solid #ddd;border-radius:12px}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>Python Web 服务</h2>
+<p>Python HTTP 服务正在运行。</p>
+<p><a href="/">返回首页</a></p>
+<p><a href="/api/status">查看服务状态</a></p>
+</div>
+</body>
+</html>"""
+        self.send_response_content(200, html)
+    def handle_status(self):
+        """返回服务状态 JSON。"""
+        data = {
+            "status": "running",
+            "service": "anytls",
+            "web": "running",
+            "mode": ANYTLS_MODE,
+            "listen_port": os.getenv("LISTEN_PORT", ""),
+            "web_port": WEB_PORT,
+            "timestamp": int(time.time())
+        }
+        self.send_response_content(
+            200,
+            json.dumps(data, ensure_ascii=False),
+            "application/json; charset=utf-8"
+        )
+    def do_HEAD(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/py", "/py/", "/api/status"):
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+# ==================== Mihomo 配置生成 ====================
+def generate_mihomo_config(listen_port):
+    """生成 Mihomo AnyTLS 客户端配置。"""
+    connection = get_connection_info(listen_port)
+    server = connection["server"]
+    port = connection["port"]
+    password = connection["password"]
+    sni = connection["sni"]
+    skip_verify = "true" if MIHOMO_SKIP_CERT_VERIFY else "false"
+    content = f'''mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+proxies:
+  - name: "AnyTLS-Server"
+    type: anytls
+    server: "{server}"
+    port: {port}
+    password: "{password}"
+    sni: "{sni}"
+    skip-cert-verify: {skip_verify}
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "AnyTLS-Server"
+      - DIRECT
+rules:
+  - MATCH,Proxy
+'''
+    MIHOMO_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = MIHOMO_FILE.with_suffix(MIHOMO_FILE.suffix + ".tmp")
+    temporary_file.write_text(content, encoding="utf-8")
+    temporary_file.replace(MIHOMO_FILE)
+    logger.info("Mihomo 配置已生成：%s", MIHOMO_FILE)
+    if MIHOMO_SKIP_CERT_VERIFY:
+        logger.warning(
+            "Mihomo 已启用 skip-cert-verify。"
+            "连接仍然加密，但不会验证服务器证书身份。"
+        )
+    return MIHOMO_FILE
+# ==================== AnyTLS 配置生成 ====================
+def generate_configs(listen_port):
+    """生成服务端连接信息和 Mihomo 配置。"""
+    connection = get_connection_info(listen_port)
+    config = {
+        "mode": connection["mode"],
+        "server": connection["server"],
+        "port": connection["port"],
+        "password": connection["password"],
+        "sni": connection["sni"],
+        "domain": connection["domain"],
+        "web_port": WEB_PORT,
+        "mihomo_config": str(MIHOMO_FILE),
+        "caddyfile": str(CADDYFILE)
+    }
+    write_json(CONFIG_FILE, config)
+    generate_mihomo_config(listen_port)
+    return config
+# ==================== Web 服务启动 ====================
+def start_web_server():
+    """启动内部 Python HTTP 服务。"""
+    global web_server, web_thread
+    if web_server is not None:
+        logger.warning("Python Web 服务已经启动。")
+        return web_server
+    if check_local_port(WEB_PORT, WEB_HOST):
+        raise RuntimeError(
+            f"Python Web 端口 {WEB_HOST}:{WEB_PORT} 已被占用。"
+        )
+    web_server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), WebHandler)
+    web_server.daemon_threads = True
+    web_thread = threading.Thread(
+        target=web_server.serve_forever,
+        name="python-web-server",
+        daemon=True
+    )
+    web_thread.start()
+    logger.info("Python Web 服务已启动：%s:%s", WEB_HOST, WEB_PORT)
+    return web_server
+# ==================== Web 服务停止 ====================
+def stop_web_server():
+    """停止内部 Python HTTP 服务。"""
+    global web_server, web_thread
+    if web_server is not None:
         try:
             web_server.shutdown()
             web_server.server_close()
-        except Exception:
-            pass
-
-    for proc in children:
-        if proc.poll() is None:
-            proc.terminate()
-
-    deadline = time.monotonic() + 10
-    for proc in children:
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
-
+        except Exception as exc:
+            logger.warning("停止 Python Web 服务时发生异常：%s", exc)
+        web_server = None
+    if web_thread is not None and web_thread.is_alive():
+        web_thread.join(timeout=5)
+    web_thread = None
+    logger.info("Python Web 服务已停止。")
+# ==================== Caddy 启动 ====================
 def start_caddy():
+    """启动 Caddy 服务。"""
+    global caddy_process
+    caddy_bin = check_caddy_binary()
+    check_caddyfile()
     command = [
-        "/usr/bin/caddy", "run",
-        "--config", str(CADDYFILE),
-        "--adapter", "caddyfile",
+        str(caddy_bin),
+        "run",
+        "--config",
+        str(CADDYFILE),
+        "--adapter",
+        "caddyfile"
     ]
-    logger.info("正在启动 Caddy / AnyTLS 监听服务")
-    proc = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=sys.stdout,
-        stderr=subprocess.STDOUT,
-        cwd=str(BASE_DIR),
-        env=os.environ.copy(),
-    )
-    time.sleep(2)
-    if proc.poll() is not None:
-        raise RuntimeError(f"Caddy 启动失败，退出代码：{proc.returncode}")
-    logger.info("Caddy 启动成功，进程 PID：%s", proc.pid)
-    return proc
-
-
-def supervise_caddy():
-    delay = RESTART_DELAY
-    while not shutdown_requested:
-        proc = None
+    env = os.environ.copy()
+    env["XDG_DATA_HOME"] = str(CADDY_DATA_DIR)
+    env["XDG_CONFIG_HOME"] = str(CADDY_CONFIG_DIR)
+    try:
+        caddy_process = subprocess.Popen(
+            command,
+            cwd=str(BASE_DIR),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1
+        )
+    except PermissionError as exc:
+        raise RuntimeError(
+            "系统禁止执行 Caddy 二进制文件。"
+            "请检查容器是否限制执行外部二进制文件，"
+            "或是否存在 noexec 文件系统限制。"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Caddy 启动失败：{exc}") from exc
+    logger.info("Caddy 已启动，PID：%s", caddy_process.pid)
+    return caddy_process
+# ==================== Caddy 日志监控 ====================
+def monitor_caddy_output(process):
+    """持续读取 Caddy 输出，避免管道缓冲区阻塞。"""
+    if process.stdout is None:
+        return
+    try:
+        for line in process.stdout:
+            line = line.rstrip()
+            if line:
+                logger.info("[Caddy] %s", line)
+            if shutdown_event.is_set():
+                break
+    except Exception as exc:
+        logger.warning("读取 Caddy 日志异常：%s", exc)
+# ==================== Caddy 停止 ====================
+def stop_caddy():
+    """停止 Caddy 子进程。"""
+    global caddy_process
+    if caddy_process is None:
+        return
+    if caddy_process.poll() is None:
+        logger.info("正在停止 Caddy...")
         try:
-            proc = start_caddy()
-            children.append(proc)
-            delay = RESTART_DELAY
-
-            while not shutdown_requested:
-                code = proc.poll()
-                if code is not None:
-                    logger.error("Caddy 意外退出，退出代码：%s", code)
-                    break
-                time.sleep(2)
-        except Exception:
-            logger.exception("Caddy 运行过程中发生异常")
-        finally:
-            if proc and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            if proc in children:
-                children.remove(proc)
-
-        if shutdown_requested:
+            caddy_process.terminate()
+            caddy_process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            logger.warning("Caddy 未及时退出，尝试强制结束。")
+            caddy_process.kill()
+            caddy_process.wait(timeout=5)
+        except Exception as exc:
+            logger.warning("停止 Caddy 时发生异常：%s", exc)
+    caddy_process = None
+    logger.info("Caddy 已停止。")
+# ==================== Caddy 进程监督 ====================
+def supervise_caddy():
+    """监控 Caddy 进程，异常退出时自动重启。"""
+    global caddy_process
+    restart_delay = 3
+    max_restart_delay = 60
+    while not shutdown_event.is_set():
+        if caddy_process is None:
             break
-        logger.warning("将在 %s 秒后重新启动 Caddy", delay)
-        end = time.monotonic() + delay
-        while not shutdown_requested and time.monotonic() < end:
-            time.sleep(0.5)
-        delay = min(delay * 2, MAX_RESTART_DELAY)
-
-def main():
-    global PASSWORD
+        return_code = caddy_process.poll()
+        if return_code is None:
+            time.sleep(2)
+            continue
+        if shutdown_event.is_set():
+            break
+        logger.error("Caddy 进程退出，退出码：%s", return_code)
+        logger.info("%s 秒后尝试重新启动 Caddy。", restart_delay)
+        if shutdown_event.wait(restart_delay):
+            break
+        try:
+            start_caddy()
+            threading.Thread(
+                target=monitor_caddy_output,
+                args=(caddy_process,),
+                name="caddy-log-monitor",
+                daemon=True
+            ).start()
+            restart_delay = 3
+        except Exception as exc:
+            logger.error("Caddy 重启失败：%s", exc)
+            restart_delay = min(restart_delay * 2, max_restart_delay)
+# ==================== 程序退出处理 ====================
+def stop_all(signum=None, frame=None):
+    """统一停止 Web 服务和 Caddy 子进程。"""
+    if shutdown_event.is_set():
+        return
+    logger.info("收到退出信号，正在关闭服务...")
+    shutdown_event.set()
+    stop_web_server()
+    stop_caddy()
+    logger.info("服务已全部停止。")
+# ==================== 信号注册 ====================
+def register_signals():
+    """注册容器终止信号。"""
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
-    logger.info("=" * 60)
-    logger.info("AnyTLS 多协议管理服务正在启动")
-    if not PASSWORD:
-        PASSWORD = secrets.token_urlsafe(24)
-        logger.info("未设置 AnyTLS 密码，已自动生成随机密码")
-    validate_password(PASSWORD)
-    # ===== 备注：按连接模式检查地址；两种模式都必须有 TLS 证书 =====
-    if ANYTLS_MODE not in ("ip", "domain"):
-        raise RuntimeError("ANYTLS_MODE 只能设置为 ip 或 domain")
-    if ANYTLS_MODE == "domain" and not DOMAIN:
-        raise RuntimeError("域名模式必须设置 DOMAIN")
-    if ANYTLS_MODE == "ip":
-        logger.info("当前为 IP 连接模式：连接地址使用公网 IP，TLS 使用 ANYTLS_SNI 对应的证书域名")
-    if not SNI:
-        raise RuntimeError("请设置 ANYTLS_SNI，填写 TLS 证书覆盖的域名")
-    # IP 模式不要求 DOMAIN，但仍需证书；IP 连接通过 SNI 使用证书域名。
-    #  write_b64_secret("TLS_CERT_B64", CERT_DIR / "fullchain.pem")
-    #  write_b64_secret("TLS_KEY_B64", CERT_DIR / "privkey.pem")
-    # ===== 备注：初始化端口和公网地址 =====
-    port = get_listen_port()
-    ipv4, ipv6 = detect_public_ips()
-    server_host, ipv4, ipv6 = configure_server_address(ipv4, ipv6)
-    # ===== 备注：生成配置并启动网站 =====
-    write_caddy_environment(port)
-    generate_configs(port, server_host, ipv4, ipv6)
-    start_web_server()
-    print_connection_info(port, server_host, ipv4, ipv6)
-    # ===== 备注：保持 Caddy 长期运行 =====
+# ==================== 启动流程 ====================
+def main():
+    """程序主入口。"""
+    global caddy_process
     try:
+        logger.info("======================================")
+        logger.info("AnyTLS 服务启动中...")
+        logger.info("项目目录：%s", BASE_DIR)
+        logger.info("数据目录：%s", DATA_DIR)
+        logger.info("======================================")
+        register_signals()
+        # 读取外部监听端口
+        listen_port = get_listen_port()
+        # 检查运行参数
+        ensure_password()
+        ensure_host_config()
+        # 检查端口冲突
+        if listen_port == WEB_PORT:
+            raise RuntimeError(
+                "外部监听端口与 Python Web 内部端口相同，"
+                "请调整 WEB_PORT。"
+            )
+        if check_local_port(WEB_PORT, WEB_HOST):
+            raise RuntimeError(
+                f"Python Web 端口 {WEB_HOST}:{WEB_PORT} 已被占用。"
+            )
+        # 生成 Caddy 配置
+        generate_caddyfile(listen_port)
+        # 生成服务端和客户端配置
+        generate_configs(listen_port)
+        # 验证 Caddy 配置
+        validate_caddyfile()
+        # 启动 Python Web 服务
+        start_web_server()
+        # 启动 Caddy
+        start_caddy()
+        # 启动日志读取线程
+        threading.Thread(
+            target=monitor_caddy_output,
+            args=(caddy_process,),
+            name="caddy-log-monitor",
+            daemon=True
+        ).start()
+        logger.info("======================================")
+        logger.info("AnyTLS 服务启动完成。")
+        logger.info("外部监听地址：%s:%s", LISTEN_HOST, listen_port)
+        logger.info("Python Web 地址：%s:%s", WEB_HOST, WEB_PORT)
+        logger.info("Web 首页：/ ")
+        logger.info("Python 页面：/py")
+        logger.info("状态接口：/api/status")
+        logger.info("Mihomo 配置：%s", MIHOMO_FILE)
+        logger.info("======================================")
+        # 监督 Caddy 进程
         supervise_caddy()
+    except KeyboardInterrupt:
+        logger.info("收到键盘中断。")
+    except Exception as exc:
+        logger.exception("程序启动或运行失败：%s", exc)
+        raise
     finally:
         stop_all()
-        logger.info("管理服务已停止")
-
-
-
+# ==================== 程序入口 ====================
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        logger.exception("Startup failed: %s", exc)
-        sys.exit(1)
+    main()
