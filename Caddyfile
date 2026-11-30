@@ -1,0 +1,30 @@
+{
+    servers :{$LISTEN_PORT} {
+        listener_wrappers {
+            anytls {
+                # The same SNI is used by the website and AnyTLS client.
+                sni {$ANYTLS_SNI}
+                user default {$ANYTLS_PASSWORD}
+                fallback true
+            }
+        }
+    }
+}
+
+{$DOMAIN}:{$LISTEN_PORT} {
+    tls {$TLS_CERT_FILE} {$TLS_KEY_FILE}
+
+    @py path /py /py/*
+    handle @py {
+        reverse_proxy 127.0.0.1:{$WEB_PORT}
+    }
+
+    @status path /api/status
+    handle @status {
+        reverse_proxy 127.0.0.1:{$WEB_PORT}
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:{$WEB_PORT}
+    }
+}
