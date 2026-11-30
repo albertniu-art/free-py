@@ -1,12 +1,15 @@
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import os
 import sys
 import json
+import secrets
 import time
 import socket
-import secrets
+import selectors
+import ipaddress
+import re
+import tempfile
 import logging
 import signal
 import shutil
@@ -20,40 +23,51 @@ import urllib.parse
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
-
 # ============================================================
 # 0. 用户配置区：所有需要修改的参数集中在这里
 # ============================================================
 # ---------- 密码配置 ----------
-# 留空：自动生成随机密码
+# 启用 AnyTLS 时，留空会生成本次运行的随机密码。
 PASSWORD = ""
+# ---------- 部署模式 ----------
+# wispbyte：面板主端口同时接收 HTTP 网页回源、HTTPS 和 AnyTLS。
+# direct：Caddy 在同一个公网 TCP 端口提供 HTTPS 网页和 AnyTLS。
+DEPLOYMENT = os.getenv("DEPLOYMENT", "wispbyte").strip().lower()
 # ---------- 连接模式 ----------
-# ip：纯 IP 模式
+# ip：使用公网 IP，domain：使用可直连的 DNS 域名。
 ANYTLS_MODE = "ip"
+# ---------- 域名 + SNI 模式 ----------
 # domain：域名 + SNI 模式
 DOMAIN = ""
-# ---------- SNI ----------
-# 可修改
+# SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 docs.microsoft.com 作为 SNI。
 SNI = "docs.microsoft.com"
+# ---------- 服务器端口+公网端口 ----------
+# PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
+PORT = ""
+PUBLIC_SERVER_PORT = ""
 # ---------- caddy日志级别 ----------
 # DEBUG、INFO、WARN、ERROR ，可以设置默认INFO
 CADDY_LOG_LEVEL = "ERROR"
-
 # ============================================================
 ANYTLS_MODE = os.getenv("ANYTLS_MODE", ANYTLS_MODE).strip().lower()
 SERVER_HOST = os.getenv("SERVER_HOST", "").strip()
 PUBLIC_SERVER_HOST = os.getenv("PUBLIC_SERVER_HOST", "").strip()
-PUBLIC_SERVER_PORT = os.getenv("PUBLIC_SERVER_PORT", "").strip()
+PUBLIC_SERVER_PORT = os.getenv("PUBLIC_SERVER_PORT", PUBLIC_SERVER_PORT).strip()
 ANYTLS_PORT = os.getenv("ANYTLS_PORT", "").strip()
 SERVER_PORT = os.getenv("SERVER_PORT", "").strip()
-PLATFORM_PORT = os.getenv("PORT", "").strip()
+PLATFORM_PORT = os.getenv("PORT", PORT).strip()
 LISTEN_HOST = os.getenv("LISTEN_HOST", "0.0.0.0").strip()
 WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1").strip()
 WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
-SNI = os.getenv("SNI", os.getenv("ANYTLS_SNI", SNI)).strip()
+WEB_ORIGIN_SCHEME = os.getenv("WEB_ORIGIN_SCHEME", "http").strip().lower()
+TLS_MODE = os.getenv("TLS_MODE", "auto").strip().lower()
+WEB_ORIGIN_CERT = os.getenv("WEB_ORIGIN_CERT", "").strip()
+WEB_ORIGIN_KEY = os.getenv("WEB_ORIGIN_KEY", "").strip()
 DOMAIN = os.getenv("DOMAIN", DOMAIN).strip()
+SNI = (os.getenv("SNI") or os.getenv("ANYTLS_SNI") or SNI).strip()
 PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", PASSWORD)).strip()
 MIHOMO_SKIP_CERT_VERIFY = os.getenv("MIHOMO_SKIP_CERT_VERIFY", "true").strip().lower() in ("1", "true", "yes", "on")
+PRINT_MIHOMO_CONFIG = os.getenv("PRINT_MIHOMO_CONFIG", "true").strip().lower() in ("1", "true", "yes", "on")
 CADDY_IMAGE = os.getenv("CADDY_IMAGE", "ghcr.io/evaneonf/caddy-anytls").strip()
 CADDY_IMAGE_TAG = os.getenv("CADDY_IMAGE_TAG", "latest").strip()
 BASE_DIR = Path(__file__).resolve().parent
@@ -66,7 +80,7 @@ LOG_FILE = Path(os.getenv("LOG_FILE", str(DATA_DIR / "app.log"))).expanduser()
 CADDY_BIN = Path(os.getenv("CADDY_BIN", str(DATA_DIR / ".local/bin/caddy"))).expanduser()
 CADDY_DATA_DIR = Path(os.getenv("CADDY_DATA_DIR", str(DATA_DIR / "caddy"))).expanduser()
 CADDY_CONFIG_DIR = Path(os.getenv("CADDY_CONFIG_DIR", str(DATA_DIR / "caddy-config"))).expanduser()
-CADDY_LOG_LEVEL = os.getenv("CADDY_LOG_LEVEL", CADDY_LOG_LEVEL).upper() 
+CADDY_LOG_LEVEL = os.getenv("CADDY_LOG_LEVEL", CADDY_LOG_LEVEL).upper()
 if CADDY_LOG_LEVEL == "DEBUG":
     log_config = "    debug\n"
 else:
@@ -149,23 +163,17 @@ def get_env_port(value, name):
         raise ValueError(f"环境变量 {name} 端口超出范围：{port}")
     return port
 def get_listen_port():
-    # 1. 按优先级读取环境变量
-    for value, name in (
-        (PLATFORM_PORT, "PORT"),
-        (ANYTLS_PORT, "ANYTLS_PORT"),
-        (SERVER_PORT, "SERVER_PORT")
-    ):
+    for value, name in ((PLATFORM_PORT, "PORT"), (ANYTLS_PORT, "ANYTLS_PORT"), (SERVER_PORT, "SERVER_PORT")):
         port = get_env_port(value, name)
         if port is not None:
-            logger.info("外部监听端口：%s（来源：%s）", port, name)
+            logger.info("Caddy 共享监听端口：%s（来源：%s）", port, name)
             return port
-    # 2. 没有配置环境变量，自动申请空闲端口
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind((LISTEN_HOST, 0))
             port = sock.getsockname()[1]
         logger.warning("未检测到环境变量端口，自动分配空闲端口：%s", port)
-        logger.warning("注意：自动分配的端口不一定被云平台映射到公网。")
+        logger.warning("自动分配的端口不一定被云平台映射到公网。")
         return port
     except OSError as exc:
         raise RuntimeError(f"自动获取空闲端口失败：{exc}") from exc
@@ -173,35 +181,61 @@ def ensure_password():
     global PASSWORD
     if not PASSWORD:
         PASSWORD = secrets.token_urlsafe(24)
-        logger.warning("未设置 ANYTLS_PASSWORD，已生成随机密码。本次密码已写入配置文件；建议在平台固定设置 ANYTLS_PASSWORD。")
+        logger.info("已为本次运行生成随机 AnyTLS 密码。")
     if len(PASSWORD) < 8:
-        raise ValueError("AnyTLS 密码长度不能少于 8 个字符。")
+        raise ValueError("AnyTLS 密码至少需要 8 个字符。")
     return PASSWORD
+def is_ip_address(host):
+    try:
+        return bool(ipaddress.ip_address(host))
+    except ValueError:
+        return False
 def ensure_host_config():
-    global DOMAIN
+    global PUBLIC_SERVER_HOST, SNI
     if ANYTLS_MODE not in ("ip", "domain"):
         raise ValueError("ANYTLS_MODE 仅支持 ip 或 domain。")
-    if not SNI:
-        raise ValueError("缺少 SNI 配置，请设置 SNI 或 ANYTLS_SNI。")
-    if not DOMAIN:
-        DOMAIN = SNI
-    if any(ch.isspace() for ch in SNI) or any(ch.isspace() for ch in DOMAIN):
-        raise ValueError("SNI 和 DOMAIN 不能包含空白字符。")
-    return DOMAIN
-def check_local_port(port, host="127.0.0.1"):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.settimeout(1)
-        return sock.connect_ex((host, int(port))) == 0
-    finally:
-        sock.close()
-def write_json(path, data):
-    path = Path(path)
+    if TLS_MODE not in ("auto", "internal"):
+        raise ValueError("TLS_MODE 仅支持 auto 或 internal。")
+    if WEB_ORIGIN_SCHEME not in ("http", "https"):
+        raise ValueError("WEB_ORIGIN_SCHEME 仅支持 http 或 https。")
+    if bool(WEB_ORIGIN_CERT) != bool(WEB_ORIGIN_KEY):
+        raise ValueError("WEB_ORIGIN_CERT 与 WEB_ORIGIN_KEY 必须一起设置。")
+    host = PUBLIC_SERVER_HOST or SERVER_HOST
+    if ANYTLS_MODE == "ip":
+        if not host:
+            host = DOMAIN if is_ip_address(DOMAIN) else get_public_ip()
+        if not is_ip_address(host):
+            raise ValueError("IP 模式请将 PUBLIC_SERVER_HOST 设为节点公网 IP。")
+        if not SNI or is_ip_address(SNI):
+            SNI = DOMAIN if DOMAIN and not is_ip_address(DOMAIN) else "anytls.local"
+    else:
+        if not DOMAIN or is_ip_address(DOMAIN):
+            raise ValueError("域名模式请将 DOMAIN 设为节点域名。")
+        host = host or DOMAIN
+        SNI = SNI or DOMAIN
+    if any(not is_ip_address(name) and not re.fullmatch(r"[A-Za-z0-9.-]+", name)
+           for name in (host, SNI, DOMAIN) if name):
+        raise ValueError("节点地址、DOMAIN 和 SNI 只能填写主机名或 IP，不能包含协议或端口。")
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    if len(SNI) > 253 or is_ip_address(SNI) or not re.fullmatch(rf"{label}(?:\.{label})*", SNI):
+        raise ValueError("AnyTLS 模块的 SNI 必须是具体的 DNS 名称。")
+    PUBLIC_SERVER_HOST = host
+def host_port(host, port):
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+def write_private_text(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False, indent=2)
-    temporary.replace(path)
+    output = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    )
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(content)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+def write_json(path, data):
+    write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 def get_public_ip():
     for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://ifconfig.me/ip"):
         try:
@@ -221,8 +255,7 @@ def detect_image_arch():
     return mapping[machine]
 def get_registry_token(repository):
     query = urllib.parse.urlencode({"scope": f"repository:{repository}:pull", "service": "ghcr.io"})
-    token_url = f"https://ghcr.io/token?{query}"
-    data = json.loads(http_request(token_url, timeout=30).decode("utf-8"))
+    data = json.loads(http_request(f"https://ghcr.io/token?{query}", timeout=30).decode("utf-8"))
     token = data.get("token") or data.get("access_token")
     if not token:
         raise RuntimeError("GHCR 未返回镜像下载令牌。")
@@ -233,12 +266,7 @@ def get_image_manifest(repository, tag, token, arch):
     headers = {"Authorization": f"Bearer {token}", "Accept": accept}
     manifest = json.loads(http_request(url, headers=headers, timeout=60).decode("utf-8"))
     if "manifests" in manifest:
-        selected = None
-        for item in manifest["manifests"]:
-            descriptor = item.get("platform", {})
-            if descriptor.get("os") == "linux" and descriptor.get("architecture") == arch:
-                selected = item
-                break
+        selected = next((item for item in manifest["manifests"] if item.get("platform", {}).get("os") == "linux" and item.get("platform", {}).get("architecture") == arch), None)
         if not selected:
             raise RuntimeError(f"镜像没有提供 linux/{arch} 版本。")
         digest = selected.get("digest")
@@ -253,9 +281,7 @@ def extract_caddy_from_layer(layer_path, destination):
     with tarfile.open(layer_path, mode="r|*") as archive:
         for member in archive:
             normalized = member.name.lstrip("./")
-            if normalized not in ("usr/bin/caddy", "bin/caddy"):
-                continue
-            if not member.isfile():
+            if normalized not in ("usr/bin/caddy", "bin/caddy") or not member.isfile():
                 continue
             source = archive.extractfile(member)
             if source is None:
@@ -330,11 +356,10 @@ def download_prebuilt_caddy():
     modules = run_command([CADDY_BIN, "list-modules"], timeout=60, label="验证最终 Caddy 模块")
     if "anytls" not in modules.lower():
         CADDY_BIN.unlink(missing_ok=True)
-        raise RuntimeError("检查完全部镜像层后，最终 Caddy 仍然没有 AnyTLS 模块。请检查镜像构建产物。")
+        raise RuntimeError("最终 Caddy 没有 AnyTLS 模块，请检查镜像构建产物。")
     run_command([CADDY_BIN, "version"], timeout=20, label="检查 Caddy 版本")
     logger.info("预编译 Caddy AnyTLS 已就绪：%s", CADDY_BIN)
     return CADDY_BIN
-
 def write_caddy_environment(listen_port):
     os.environ["LISTEN_HOST"] = LISTEN_HOST
     os.environ["LISTEN_PORT"] = str(listen_port)
@@ -345,47 +370,53 @@ def write_caddy_environment(listen_port):
     os.environ["ANYTLS_PASSWORD"] = ensure_password()
     os.environ["XDG_DATA_HOME"] = str(CADDY_DATA_DIR)
     os.environ["XDG_CONFIG_HOME"] = str(CADDY_CONFIG_DIR)
-
 def generate_caddyfile(listen_port):
     write_caddy_environment(listen_port)
     password_token = json.dumps(ensure_password(), ensure_ascii=False)
-    sni_token = json.dumps(SNI, ensure_ascii=False)
+    caddy_host, caddy_port = LISTEN_HOST, listen_port
+    if DEPLOYMENT == "wispbyte":
+        caddy_host, caddy_port = "127.0.0.1", web_server.tls_port
+    backend_host = "127.0.0.1" if WEB_HOST == "0.0.0.0" else WEB_HOST
+    primary = PUBLIC_SERVER_HOST if ANYTLS_MODE == "ip" else DOMAIN
+    hosts = dict.fromkeys((primary, SNI))
+    if DEPLOYMENT == "wispbyte" and WEB_ORIGIN_SCHEME == "https" and DOMAIN:
+        hosts[DOMAIN] = None
     content = f'''{{
+    auto_https disable_redirects
     skip_install_trust
-    {log_config}
-    servers :{listen_port} {{
+    default_sni {primary}
+{log_config}
+    servers {host_port(caddy_host, caddy_port)} {{
+        protocols h1 h2
         listener_wrappers {{
             anytls {{
-                sni {sni_token}
+                sni {SNI}
                 user default {password_token}
-                log_node_info true
             }}
         }}
     }}
 }}
-{DOMAIN}:{listen_port} {{
-    tls internal
-    header -Server
-    reverse_proxy {WEB_HOST}:{WEB_PORT}
+'''
+    for host in hosts:
+        tls = ""
+        cert_host = DOMAIN if DOMAIN in hosts else SNI
+        if WEB_ORIGIN_CERT and host == cert_host:
+            cert = json.dumps(str(resolve_path(Path(WEB_ORIGIN_CERT).expanduser())))
+            key = json.dumps(str(resolve_path(Path(WEB_ORIGIN_KEY).expanduser())))
+            tls = f"    tls {cert} {key}\n"
+        elif ANYTLS_MODE == "ip" or TLS_MODE == "internal" or DEPLOYMENT == "wispbyte":
+            tls = "    tls internal\n"
+        content += f'''https://{host_port(host, caddy_port)} {{
+    bind {caddy_host}
+{tls}    header -Server
+    reverse_proxy {host_port(backend_host, WEB_PORT)}
 }}
 '''
-    CADDYFILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = CADDYFILE.with_suffix(CADDYFILE.suffix + ".tmp")
-    temporary.write_text(content, encoding="utf-8")
-    temporary.replace(CADDYFILE)
-    logger.info("Caddyfile 已自动生成：%s", CADDYFILE)
-    logger.info("AnyTLS 与 HTTPS 网站共用端口：%s", listen_port)
+    write_private_text(CADDYFILE, content)
+    logger.info("Caddyfile 已生成：%s", CADDYFILE)
     return CADDYFILE
-
 def get_server_host():
-    if PUBLIC_SERVER_HOST:
-        return PUBLIC_SERVER_HOST
-    if SERVER_HOST:
-        return SERVER_HOST
-    public_ip = get_public_ip()
-    if public_ip:
-        return public_ip
-    return DOMAIN
+    return PUBLIC_SERVER_HOST or SERVER_HOST or DOMAIN
 def get_server_port(listen_port):
     if PUBLIC_SERVER_PORT:
         return get_env_port(PUBLIC_SERVER_PORT, "PUBLIC_SERVER_PORT")
@@ -417,17 +448,14 @@ proxy-groups:
 rules:
   - MATCH,Proxy
 '''
-    MIHOMO_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = MIHOMO_FILE.with_suffix(MIHOMO_FILE.suffix + ".tmp")
-    temporary.write_text(content, encoding="utf-8")
-    temporary.replace(MIHOMO_FILE)
+    write_private_text(MIHOMO_FILE, content)
     logger.info("Mihomo 配置已生成：%s", MIHOMO_FILE)
     if MIHOMO_SKIP_CERT_VERIFY:
         logger.warning("Mihomo skip-cert-verify=true：连接加密，但不会验证服务器证书身份。")
     return MIHOMO_FILE
 def generate_configs(listen_port):
     connection = get_connection_info(listen_port)
-    config = {"mode": connection["mode"], "server": connection["server"], "port": connection["port"], "password": connection["password"], "sni": connection["sni"], "domain": connection["domain"], "web_port": WEB_PORT, "mihomo_config": str(MIHOMO_FILE), "caddyfile": str(CADDYFILE), "caddy_binary": str(CADDY_BIN)}
+    config = {"mode": connection["mode"], "server": connection["server"], "port": connection["port"], "password": connection["password"], "sni": connection["sni"], "domain": connection["domain"], "web_port": WEB_PORT, "listen_port": listen_port, "mihomo_config": str(MIHOMO_FILE), "caddyfile": str(CADDYFILE), "caddy_binary": str(CADDY_BIN)}
     write_json(CONFIG_FILE, config)
     generate_mihomo_config(listen_port)
     logger.info("AnyTLS JSON 配置已生成：%s", CONFIG_FILE)
@@ -459,117 +487,117 @@ class WebHandler(BaseHTTPRequestHandler):
             self.wfile.write(content)
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/api/status":
+        if path == "/":
+            self.handle_index()
+        elif path == "/api/status":
             self.handle_status()
         elif path == "/api/routes":
             self.handle_routes()
         elif path in ("/py", "/py/"):
-            self.handle_python_page()
-        elif path == "/":
-            self.handle_index()
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         else:
             self.send_response_content(404, "404 Not Found", "text/plain; charset=utf-8")
+    do_HEAD = do_GET
     def handle_index(self):
-        host = self.headers.get("Host", "localhost")
-        scheme = self.headers.get("X-Forwarded-Proto", "https")
-        base_url = f"{scheme}://{host}"
-        routes = [
-            ("HTML 首页", "/", "默认首页"),
-            ("Python 服务页面", "/py", "Python Web 页面"),
-            ("服务状态 API", "/api/status", "返回当前服务状态 JSON"),
-            ("Web 路由列表 API", "/api/routes", "列出全部页面和接口地址")
-        ]
-        route_html = "".join(
-            f'<li><strong>{name}</strong> — '
-            f'<a href="{path}">{base_url}{path}</a><br>'
-            f'<small>{description}</small></li>'
-            for name, path, description in routes
-        )
-        html = f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
+        self.send_response_content(200, """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AnyTLS 服务首页</title>
+<title>向绿而行｜环保公益</title>
 <style>
-body{{font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:20px;line-height:1.7;color:#333}}
-.card{{padding:24px;border:1px solid #ddd;border-radius:12px}}
-.status{{color:green;font-weight:bold}}
-li{{margin:14px 0;overflow-wrap:anywhere}}
-a{{color:#1677ff;text-decoration:none}}
-small{{color:#666}}
+body{max-width:68rem;margin:auto;padding:1rem;background:#f4f3eb;color:#172d24;font:16px/1.7 system-ui,sans-serif}
+header,footer{padding:1rem 0}
+section{padding:clamp(2rem,8vw,6rem);border-radius:1rem;color:#f7f6ed;background:radial-gradient(ellipse at 100% 110%,#547652,transparent 58%),#143629}
+section p{margin:0;max-width:26rem}
+h1{margin:.5rem 0;font:700 clamp(2.5rem,8vw,5rem)/1.12 "Songti SC",SimSun,serif}
+h2{margin:2rem 0 .8rem}
+ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:1rem;margin:0;padding:0;list-style:none}
+li{padding:.75rem 0;border-top:1px solid #aebcaf}
+footer{margin-top:1.5rem;border-top:1px solid #aebcaf;font-size:.875rem}
+a{color:inherit;text-underline-offset:.25em}
+footer a+a{margin-left:1rem}
 </style>
-</head>
-<body>
-<div class="card">
-<h2>AnyTLS + Web 共用端口</h2>
-<p class="status">服务状态：运行中</p>
-<p>当前网站与 AnyTLS 使用同一个 TCP 端口。</p>
-<h3>Web 页面与 API 接口</h3>
-<ul>{route_html}</ul>
-<p>接口列表也可以通过 <a href="/api/routes">/api/routes</a> 获取 JSON。</p>
-</div>
-</body>
-</html>"""
-        self.send_response_content(200, html)
-    def handle_python_page(self):
-        html = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Python 服务</title>
-<style>
-body{font-family:Arial,sans-serif;max-width:760px;margin:50px auto;padding:20px;line-height:1.7;color:#333}
-.card{padding:24px;border:1px solid #ddd;border-radius:12px}
-</style>
-</head>
-<body>
-<div class="card">
-<h2>Python Web 服务</h2>
-<p>Python HTTP 服务正在运行。</p>
-<p><a href="/">返回首页</a></p>
-<p><a href="/api/status">查看服务状态</a></p>
-</div>
-</body>
-</html>"""
-        self.send_response_content(200, html)
+<header><strong>向绿而行</strong></header>
+<main><section><p>环保公益倡导</p>
+<h1>让日常<br>更绿一点。</h1>
+<p>从今天能做到的一件事开始。</p></section>
+<h2>今天就能做的三件事</h2><ul>
+<li><strong>重复使用</strong><br>自带水杯和购物袋。</li>
+<li><strong>低碳出行</strong><br>短途步行或骑行，通勤多搭公交。</li>
+<li><strong>垃圾分类</strong><br>按当地指引投放和回收。</li></ul></main>
+<footer><a href="/api/status">状态 API</a><a href="/api/routes">路由 API</a></footer></html>""")
     def handle_status(self):
-        data = {"status": "running", "service": "anytls", "web": "running", "mode": ANYTLS_MODE, "listen_port": os.getenv("LISTEN_PORT", ""), "web_port": WEB_PORT, "caddy_pid": caddy_process.pid if caddy_process else None, "timestamp": int(time.time())}
+        data = {"status": "running", "service": "python-web", "web": "running", "mode": ANYTLS_MODE, "listen_port": os.getenv("LISTEN_PORT", ""), "web_port": WEB_PORT, "caddy_pid": caddy_process.pid if caddy_process else None, "timestamp": int(time.time())}
         self.send_response_content(200, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8")
     def handle_routes(self):
         host = self.headers.get("Host", "localhost")
         scheme = self.headers.get("X-Forwarded-Proto", "https")
-        routes = [
-            {"name": "HTML 首页", "path": "/", "url": f"{scheme}://{host}/", "type": "html"},
-            {"name": "Python 服务页面", "path": "/py", "url": f"{scheme}://{host}/py", "type": "html"},
-            {"name": "服务状态 API", "path": "/api/status", "url": f"{scheme}://{host}/api/status", "type": "json"},
-            {"name": "Web 路由列表 API", "path": "/api/routes", "url": f"{scheme}://{host}/api/routes", "type": "json"}
-        ]
-        data = {
-            "service": "anytls-web",
-            "default_page": "/",
-            "routes": routes
-        }
+        routes = [{"name": "HTML 首页", "path": "/", "url": f"{scheme}://{host}/", "type": "html"}, {"name": "服务状态 API", "path": "/api/status", "url": f"{scheme}://{host}/api/status", "type": "json"}, {"name": "Web 路由列表 API", "path": "/api/routes", "url": f"{scheme}://{host}/api/routes", "type": "json"}]
+        data = {"service": "anytls-web", "default_page": "/", "routes": routes}
         self.send_response_content(200, json.dumps(data, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
-    def do_HEAD(self):
-        path = urlparse(self.path).path
-        if path in ("/", "/py", "/py/", "/api/status", "/api/routes"):
-            self.send_response(200)
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-        else:
-            self.send_response(404)
-            self.end_headers()
-
+class SharedWebServer(ThreadingHTTPServer):
+    def __init__(self, address):
+        self.connections = threading.BoundedSemaphore(256)
+        super().__init__(address, WebHandler)
+        try:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                self.tls_port = sock.getsockname()[1]
+        except OSError:
+            self.server_close()
+            raise
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connections.release()
+            raise
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(10)
+            first_byte = request.recv(1, socket.MSG_PEEK)
+            if first_byte == b"\x16":
+                self.relay_tls(request)
+            elif first_byte:
+                super().process_request_thread(request, client_address)
+        except OSError as exc:
+            logger.debug("共享端口连接结束：%s", exc)
+        finally:
+            request.close()
+            self.connections.release()
+    def relay_tls(self, client):
+        with socket.create_connection(("127.0.0.1", self.tls_port), timeout=5) as upstream, \
+                selectors.DefaultSelector() as selector:
+            client.settimeout(30)
+            upstream.settimeout(30)
+            selector.register(client, selectors.EVENT_READ, upstream)
+            selector.register(upstream, selectors.EVENT_READ, client)
+            while selector.get_map() and not shutdown_event.is_set():
+                for event, _ in selector.select(timeout=1):
+                    source, target = event.fileobj, event.data
+                    data = source.recv(65536)
+                    if data:
+                        target.sendall(data)
+                    else:
+                        selector.unregister(source)
+                        try:
+                            target.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
 def start_web_server():
-    global web_server, web_thread
+    global WEB_PORT, web_server, web_thread
     if web_server is not None:
         return web_server
-    if check_local_port(WEB_PORT, WEB_HOST):
-        raise RuntimeError(f"Python Web 端口 {WEB_HOST}:{WEB_PORT} 已被占用。")
-    web_server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), WebHandler)
-    web_server.daemon_threads = True
+    address = (WEB_HOST, WEB_PORT)
+    if DEPLOYMENT == "wispbyte":
+        web_server = SharedWebServer(address)
+    else:
+        web_server = ThreadingHTTPServer(address, WebHandler)
+    WEB_PORT = web_server.server_port
     web_thread = threading.Thread(target=web_server.serve_forever, name="python-web-server", daemon=True)
     web_thread.start()
     logger.info("Python Web 服务已启动：%s:%s", WEB_HOST, WEB_PORT)
@@ -665,46 +693,40 @@ def register_signals():
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
 def main():
-    global caddy_process
+    global WEB_HOST, WEB_PORT
     try:
-        logger.info("======================================")
-        logger.info("单文件 AnyTLS 服务启动中...")
-        logger.info("项目目录：%s", BASE_DIR)
-        logger.info("数据目录：%s", DATA_DIR)
-        logger.info("======================================")
         register_signals()
+        if DEPLOYMENT not in ("wispbyte", "direct"):
+            raise ValueError("DEPLOYMENT 仅支持 wispbyte 或 direct。")
         listen_port = get_listen_port()
         ensure_password()
         ensure_host_config()
-        if listen_port == WEB_PORT:
-            raise RuntimeError("AnyTLS 外部监听端口与 Python Web 内部端口相同，请调整 WEB_PORT。")
-        if check_local_port(WEB_PORT, WEB_HOST):
-            raise RuntimeError(f"Python Web 端口 {WEB_HOST}:{WEB_PORT} 已被占用。")
-        logger.info("正在获取预编译 Caddy AnyTLS，不会下载 Go 或执行源码编译。")
+        if DEPLOYMENT == "wispbyte":
+            WEB_HOST, WEB_PORT = LISTEN_HOST, listen_port
+        elif listen_port == WEB_PORT:
+            raise ValueError("WEB_PORT 是 Python 的内部端口，请与共享公网监听端口使用不同的值。")
         download_prebuilt_caddy()
-        generate_caddyfile(listen_port)
-        generate_configs(listen_port)
-        validate_caddyfile()
         start_web_server()
-        process = start_caddy()
-        threading.Thread(target=monitor_caddy_output, args=(process,), name="caddy-log-monitor", daemon=True).start()
-        logger.info("======================================")
-        logger.info("AnyTLS 服务启动完成。")
-        logger.info("外部监听地址：%s:%s", LISTEN_HOST, listen_port)
-        logger.info("Python Web 地址：%s:%s", WEB_HOST, WEB_PORT)
-        logger.info("Web 首页：/")
-        logger.info("Python 页面：/py")
-        logger.info("状态接口：/api/status")
-        logger.info("Caddyfile：%s", CADDYFILE)
-        logger.info("Mihomo 配置：%s", MIHOMO_FILE)
-        logger.info("JSON 配置：%s", CONFIG_FILE)
-        logger.info("======================================")
-        logger.info("========== mihomo.yaml 配置开始 ==========")
-        print(MIHOMO_FILE.read_text(encoding="utf-8"), flush=True)
-        logger.info("========== mihomo.yaml 配置结束 ==========")
-        supervise_caddy()
-    except KeyboardInterrupt:
-        logger.info("收到键盘中断。")
+        generate_caddyfile(listen_port)
+        validate_caddyfile()
+        generate_configs(listen_port)
+        if not shutdown_event.is_set():
+            process = start_caddy()
+            threading.Thread(
+                target=monitor_caddy_output, args=(process,), name="caddy-log-monitor", daemon=True
+            ).start()
+            public_port = get_server_port(listen_port)
+            endpoint = host_port(get_server_host(), public_port)
+            logger.info("AnyTLS 和 HTTPS 网页共用入口：%s", endpoint)
+            primary = get_server_host() if ANYTLS_MODE == "ip" else DOMAIN
+            logger.info("直连首页：https://%s/", host_port(primary, public_port))
+            if DEPLOYMENT == "wispbyte" and DOMAIN and not is_ip_address(DOMAIN):
+                logger.info("平台域名首页：https://%s/", DOMAIN)
+            if PRINT_MIHOMO_CONFIG:
+                logger.info("========== mihomo.yaml 配置开始 ==========")
+                print(MIHOMO_FILE.read_text(encoding="utf-8"), end="", flush=True)
+                logger.info("========== mihomo.yaml 配置结束 ==========")
+            supervise_caddy()
     except Exception as exc:
         logger.exception("程序启动或运行失败：%s", exc)
         raise
