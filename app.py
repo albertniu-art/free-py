@@ -13,6 +13,30 @@ import urllib.error
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+# ==================== 环境变量配置 ====================
+# 保留原有环境变量名称和读取方式
+ANYTLS_MODE = os.getenv("ANYTLS_MODE", "ip").strip().lower()
+SERVER_HOST = os.getenv("SERVER_HOST", "").strip()
+PUBLIC_SERVER_HOST = os.getenv("PUBLIC_SERVER_HOST", "").strip()
+PUBLIC_SERVER_PORT = os.getenv("PUBLIC_SERVER_PORT", "").strip()
+ANYTLS_PORT = os.getenv("ANYTLS_PORT", "").strip()
+SERVER_PORT = os.getenv("SERVER_PORT", "").strip()
+# 平台注入端口，优先级高于原来的自定义端口
+PLATFORM_PORT = os.getenv("PORT", "").strip()
+# 监听地址
+LISTEN_HOST = os.getenv("LISTEN_HOST", "0.0.0.0").strip()
+WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1").strip()
+WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
+# SNI 兼容原来的 SNI，同时支持 ANYTLS_SNI
+SNI = os.getenv("SNI", os.getenv("ANYTLS_SNI", "")).strip()
+DOMAIN = os.getenv("DOMAIN", "").strip()
+# 密码兼容 ANYTLS_PASSWORD 和旧 PASSWORD 环境变量
+PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", "")).strip()
+# Mihomo 自签名证书验证选项
+MIHOMO_SKIP_CERT_VERIFY = os.getenv(
+    "MIHOMO_SKIP_CERT_VERIFY",
+    "true"
+).strip().lower() in ("1", "true", "yes", "on")
 # ==================== 路径配置 ====================
 BASE_DIR = Path(__file__).resolve().parent
 # 保留原有目录结构，同时支持环境变量自定义
@@ -45,30 +69,6 @@ CADDY_DATA_DIR = resolve_path(CADDY_DATA_DIR)
 CADDY_CONFIG_DIR = resolve_path(CADDY_CONFIG_DIR)
 for directory in (DATA_DIR, CERT_DIR, CADDY_DATA_DIR, CADDY_CONFIG_DIR, CADDY_BIN.parent):
     directory.mkdir(parents=True, exist_ok=True)
-# ==================== 环境变量配置 ====================
-# 保留原有环境变量名称和读取方式
-ANYTLS_MODE = os.getenv("ANYTLS_MODE", "ip").strip().lower()
-SERVER_HOST = os.getenv("SERVER_HOST", "").strip()
-PUBLIC_SERVER_HOST = os.getenv("PUBLIC_SERVER_HOST", "").strip()
-PUBLIC_SERVER_PORT = os.getenv("PUBLIC_SERVER_PORT", "").strip()
-ANYTLS_PORT = os.getenv("ANYTLS_PORT", "").strip()
-SERVER_PORT = os.getenv("SERVER_PORT", "").strip()
-# 平台注入端口，优先级高于原来的自定义端口
-PLATFORM_PORT = os.getenv("PORT", "").strip()
-# 监听地址
-LISTEN_HOST = os.getenv("LISTEN_HOST", "0.0.0.0").strip()
-WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1").strip()
-WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
-# SNI 兼容原来的 SNI，同时支持 ANYTLS_SNI
-SNI = os.getenv("SNI", os.getenv("ANYTLS_SNI", "")).strip()
-DOMAIN = os.getenv("DOMAIN", "").strip()
-# 密码兼容 ANYTLS_PASSWORD 和旧 PASSWORD 环境变量
-PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", "")).strip()
-# Mihomo 自签名证书验证选项
-MIHOMO_SKIP_CERT_VERIFY = os.getenv(
-    "MIHOMO_SKIP_CERT_VERIFY",
-    "true"
-).strip().lower() in ("1", "true", "yes", "on")
 # ==================== 日志配置 ====================
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
