@@ -1,184 +1,145 @@
-# AnyTLS + Website 单端口多协议管理器
+# Daybreak Journal · AnyTLS 单端口部署
 
-一个基于 Python + Caddy 的轻量级服务管理程序，将 HTTPS 网站和 AnyTLS 代理整合到同一个 TCP 监听端口，实现单端口、多协议共存。
+[anytls_wispbyte.py](./anytls_wispbyte.py) 是一个使用 Python 和带 AnyTLS 模块的 Caddy 的单文件启动脚本。网页、状态 API 和 AnyTLS 共用一个公网 TCP 端口。支持 Wispbyte 网页回源、VPS 直连、IP 节点和域名节点，启动后自动生成 Mihomo 配置。
 
-支持 IP 和域名两种连接模式，自动检测公网 IPv4 / IPv6 地址，自动生成 Mihomo 客户端配置，并提供 Web 状态接口。
+首页是英文个人博客 **Daybreak Journal**，采用单页布局，页底提供两个 JSON API 直达链接。
 
-## 1. 项目功能
+## 1. 快速开始
 
-- **单端口复用**：Caddy 统一监听 TCP 端口，同时处理 HTTPS 网站和 AnyTLS 连接。
-- **HTTPS 网站**：访问 `/` 显示服务运行状态。
-- **Python 接口**：访问 `/py` 或 `/py/` 返回 Python 服务信息。
-- **状态接口**：访问 `/api/status` 获取 JSON 状态信息。
-- **双连接模式**：支持 IP 直连模式和域名连接模式。
-- **TLS SNI**：支持独立配置 SNI，IP 连接模式也需要提供证书对应的域名。
-- **证书管理**：通过 Base64 环境变量注入 TLS 证书和私钥。
-- **自动检测公网 IP**：尝试获取公网 IPv4 和 IPv6 地址。
-- **公网地址覆盖**：支持配置平台分配的公网代理域名和端口。
-- **自动生成密码**：未设置 AnyTLS 密码时自动生成随机密码。
-- **自动生成客户端配置**：生成 Mihomo YAML 配置文件。
-- **进程监控**：Caddy 意外退出时自动重启，并采用递增重启间隔。
-- **轻量化运行**：不依赖 Python 第三方 pip 包，不需要 systemd 或 apt。
-
-## 2. 项目运行架构
-
-```text
-                  客户端
-                     |
-                     | TCP / TLS
-                     |
-               Caddy 统一入口
-                     |
-               同一个监听端口
-                     |
-             TLS / 协议识别与分流
-                /          \
-               /            \
-          HTTPS 网站         AnyTLS
-              |                |
-         Python Web服务     AnyTLS服务
-              |
-       -----------------
-       |       |       |
-       /      /py   /api/status
-       |       |       |
-       首页   Python   状态接口
-```
-
-说明：
-
-- Caddy 负责统一入口和协议分流。
-- Python Web 服务仅监听本机 `127.0.0.1:8080`。
-- AnyTLS 和 HTTPS 共用外部 TCP 监听端口。
-- 实际协议识别、TLS 终止和连接转发依赖对应的 Caddy AnyTLS 插件及 Caddyfile 配置。
-
-## 3. 项目文件结构
-
-```text
-project/
-├── main.py                 # Python 主程序
-├── Caddyfile               # Caddy 与 AnyTLS 分流配置
-├── certs/
-│   ├── fullchain.pem       # TLS 完整证书链
-│   └── privkey.pem         # TLS 私钥
-└── anytls/
-    ├── config.json         # 服务端连接信息
-    ├── mihomo.yaml         # Mihomo 客户端配置
-    └── manager.log         # 运行日志
-```
-
-说明：
-
-- `main.py` 负责环境变量读取、证书写入、网站服务、配置生成和进程管理。
-- `Caddyfile` 负责 Caddy 入口及协议分流。
-- `certs/` 存放运行时生成的 TLS 证书文件。
-- `anytls/` 存放自动生成的配置文件和日志。
-
-注意：程序不会自动下载 Caddy，也不会自动安装 AnyTLS 插件。部署环境必须预先提供 `/usr/bin/caddy` 和正确的 Caddyfile。
-
-## 4. 连接模式
-
-### 4.1 IP 连接模式
-
-默认配置：
-
-```python
-ANYTLS_MODE = "ip"
-DOMAIN = ""
-SNI = "docs.microsoft.com"
-```
-
-特点：
-
-- 客户端连接地址使用公网 IP。
-- 不要求配置自己的连接域名。
-- TLS SNI 使用独立配置的域名。
-- TLS 证书必须覆盖所配置的 SNI 域名。
-
-示例：
-
-```text
-服务器地址：1.2.3.4
-服务器端口：443
-SNI：example.com
-证书域名：example.com
-```
-
-注意：这里的 IP 和域名仅为示例。不能随意使用其他网站的域名作为 SNI，必须使用自己控制且与服务器证书匹配的域名。
-
-### 4.2 域名连接模式
-
-配置：
-
-```python
-ANYTLS_MODE = "domain"
-DOMAIN = "example.com"
-SNI = "example.com"
-```
-
-特点：
-
-- 客户端连接地址使用指定域名。
-- `DOMAIN` 为连接地址。
-- `SNI` 为 TLS 握手使用的服务器名称。
-- 默认情况下 SNI 可以通过 `DOMAIN` 自动补充。
-
-也可以单独配置：
+1. 将 [anytls_wispbyte.py](./anytls_wispbyte.py) 上传到服务端，建议使用 Python 3.11 或更新版本。
+2. 在平台面板设置环境变量。保留平台网页入口可使用下方的 Wispbyte 示例，VPS 直连可使用域名示例。
+3. 启动脚本，确认控制台显示共享入口。将生成的 `anytls/mihomo.yaml` 导入支持 AnyTLS 的 Mihomo 客户端。
 
 ```bash
-ANYTLS_MODE=domain
-DOMAIN=example.com
-ANYTLS_SNI=example.com
+python3 anytls_wispbyte.py
 ```
 
-## 5. 环境变量配置
+如果平台入口固定为 `main.py`，可将脚本改名后运行 `python3 main.py`。下面的配置块是环境变量示例，在托管面板中逐项填写即可。请把示例 IP、域名、端口和密码换成自己的值。环境变量优先于脚本中的默认值。
 
-### 5.1 必需环境变量
+Linux `amd64` 和 `arm64` 可以自动从 GHCR 获取预编译 Caddy。也可以用 `CADDY_BIN` 指向已有的可执行文件，前提是它包含 `caddy.listeners.anytls` 模块。Python 部分只使用标准库。
 
-| 环境变量 | 说明 |
-|---|---|
-| `TLS_CERT_B64` | Base64 编码的完整 TLS 证书链 |
-| `TLS_KEY_B64` | Base64 编码的 TLS 私钥 |
-| `ANYTLS_SNI` | TLS 证书对应的域名 |
+## 2. 运行方式
 
-IP 模式和域名模式都必须提供 TLS 证书及私钥。
-
-### 5.2 连接模式配置
-
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `ANYTLS_MODE` | `ip` | 连接模式：ip 或 domain |
-| `DOMAIN` | 空 | 域名模式下的连接域名 |
-| `ANYTLS_SERVER` | 自动检测 | 手动指定服务端连接地址 |
-| `ANYTLS_SNI` | 代码默认值或 DOMAIN | TLS 握手 SNI |
-
-### 5.3 端口配置
-
-端口读取优先级：
+| 部署模式 | 公网入口 | 网页访问 |
+| --- | --- | --- |
+| `DEPLOYMENT=wispbyte` | 同一 TCP 端口接收 HTTP、HTTPS 和 AnyTLS | 可以保留平台分配的网页域名，也可以直接访问公开的 HTTP 端口 |
+| `DEPLOYMENT=direct` | Caddy 在同一 TCP 端口处理 HTTPS 和 AnyTLS | 通过直连域名或 IP 访问 HTTPS |
 
 ```text
-ANYTLS_PORT
-     ↓
-SERVER_PORT
-     ↓
-PORT
-     ↓
-自动分配
+Wispbyte 共享入口
+平台网页回源 ── HTTP ──┐
+公网直连 ── HTTPS/AnyTLS ─┴─ PORT
+                           ├─ HTTP → Python 首页和 API
+                           └─ TLS  → Caddy → HTTPS 首页和 API，或 AnyTLS
+
+直连共享入口
+公网直连 ── HTTPS/AnyTLS ── PORT（Caddy）
+                           ├─ HTTPS → Python 首页和 API
+                           └─ AnyTLS → 代理转发
 ```
 
-| 环境变量 | 说明 |
-|---|---|
-| `ANYTLS_PORT` | AnyTLS 监听端口 |
-| `SERVER_PORT` | 平台分配的服务端口 |
-| `PORT` | 平台默认端口 |
+平台的普通 HTTP/HTTPS 反向代理用于网页。AnyTLS 需要公网可达的原始 TCP 入口。两者可以到达服务器的同一个监听端口，但平台对外的网页端口和节点拨号端口可能不同。[Cloudflare 代理端口说明](https://developers.cloudflare.com/fundamentals/reference/network-ports/)
 
-如果平台提供固定端口，建议优先使用平台指定的端口。
+## 3. IP 和域名怎么选
 
-### 5.4 公网代理配置
+### Wispbyte 网页域名 + AnyTLS 直连 IP
 
-| 环境变量 | 说明 |
-|---|---|
-| `ANYTLS_PUBLIC_SERVER` | 平台分配的公网代理域名或 IP |
-| `ANYTLS_PUBLIC_PORT` | 平台分配的公网代理端口 |
+适合平台分配了网页子域名，同时面板提供公网 IP 和 TCP 映射的情况。将 `PORT` 设为容器主监听端口。
 
-适用于 Koyeb 等通过 TCP Proxy 提供公网访问入口的平台
+```dotenv
+DEPLOYMENT=wispbyte
+ANYTLS_MODE=ip
+DOMAIN=site.example.com
+PUBLIC_SERVER_HOST=203.0.113.10
+SNI=site.example.com
+PORT=12180
+WEB_ORIGIN_SCHEME=http
+ANYTLS_PASSWORD=replace-with-a-long-random-password
+```
+
+访客打开平台的网页域名，Mihomo 连接公网 IP 的 TCP 端口。示例假定公网端口也为 `12180`。如果公网映射端口不同，另设 `PUBLIC_SERVER_PORT` 为客户端实际连接的端口。
+
+### 只有公网 IP
+
+```dotenv
+DEPLOYMENT=wispbyte
+ANYTLS_MODE=ip
+DOMAIN=
+PUBLIC_SERVER_HOST=203.0.113.10
+SNI=anytls.local
+PORT=12180
+WEB_ORIGIN_SCHEME=http
+ANYTLS_PASSWORD=replace-with-a-long-random-password
+```
+
+在面板里明确留空 `DOMAIN`。如果面板不能保存空值，就在脚本配置区将 `DOMAIN` 改为 `""`。`anytls.local` 是 TLS 握手使用的名称，无需添加 DNS 记录。Mihomo 拨公网 IP。网页可访问 `http://203.0.113.10:12180/`，也可使用 HTTPS 并在客户端信任 Caddy 的本地 CA。
+
+### 用直连域名作为 AnyTLS 节点地址
+
+将自有域名的 `A` 记录指向服务器公网 IPv4。使用 Cloudflare 管理 DNS 时，选择 **仅 DNS**，让客户端直达原始 TCP 端口。
+
+```dotenv
+DEPLOYMENT=direct
+ANYTLS_MODE=domain
+DOMAIN=node.example.com
+SNI=node.example.com
+PORT=443
+TLS_MODE=auto
+MIHOMO_SKIP_CERT_VERIFY=false
+ANYTLS_PASSWORD=replace-with-a-long-random-password
+```
+
+清空旧的 `PUBLIC_SERVER_HOST` 和 `SERVER_HOST`，让 Mihomo 使用 `DOMAIN` 拨号。上述示例以 VPS 直连为例，Caddy 会为满足验证条件的域名管理 HTTPS 证书。若托管平台需要保留 HTTP 网页回源，可以使用 `DEPLOYMENT=wispbyte` 和平台主端口。Wispbyte 模式默认使用 Caddy 本地 CA，客户端要正常校验证书，需要信任该 CA 或配置受信证书。[Caddy 自动 HTTPS 文档](https://caddyserver.com/docs/automatic-https)
+
+## 4. 常用环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `DEPLOYMENT` | 默认 `wispbyte`，也可选 `direct` |
+| `ANYTLS_MODE` | 默认 `ip`。用直连域名拨号时设为 `domain` |
+| `DOMAIN` | 域名模式的目标名称，也可作为 Wispbyte 网页域名。纯 IP 部署可明确留空 |
+| `PUBLIC_SERVER_HOST` | 覆盖 Mihomo 的拨号地址，优先于 `SERVER_HOST`。IP 模式建议填面板分配的公网 IP |
+| `SNI` / `ANYTLS_SNI` | TLS 握手名称，优先读取 `SNI`。必须是具体 DNS 名称。IP 模式可用 `anytls.local` |
+| `PORT` | 共享监听端口。优先级为 `PORT` → `ANYTLS_PORT` → `SERVER_PORT` → 自动选择本地空闲端口 |
+| `PUBLIC_SERVER_PORT` | Mihomo 实际连接的公网端口。省略时与监听端口相同 |
+| `ANYTLS_PASSWORD` | 至少 8 个字符。留空时，每次运行会生成新的随机密码 |
+| `TLS_MODE` | 默认 `auto`。设为 `internal` 使用 Caddy 本地 CA。IP 和 Wispbyte 模式默认采用本地 CA |
+| `WEB_ORIGIN_SCHEME` | 默认 `http`。平台需要 HTTPS 回源时设为 `https`，并配置平台信任的源站证书 |
+| `WEB_ORIGIN_CERT` / `WEB_ORIGIN_KEY` | 成对填写 PEM 证书链和私钥的文件路径，用于对应的 TLS 站点 |
+| `MIHOMO_SKIP_CERT_VERIFY` | 默认 `true`，生成的 Mihomo 配置会跳过证书身份校验。使用受信证书或在客户端信任本地 CA 后可设为 `false` |
+| `PRINT_MIHOMO_CONFIG` | 默认 `true`，完整 YAML 会打印到控制台。设为 `false` 仅生成文件 |
+
+托管平台建议显式设置 `PORT`。脚本自动分配的是本地监听端口，公网映射仍由平台决定。默认控制台输出、`mihomo.yaml`、`config.json` 和生成的 `Caddyfile` 都可能包含节点密码，发布仓库或分享日志前请删去敏感值。
+
+## 5. 页面、接口和运行文件
+
+| 路径 | 响应 |
+| --- | --- |
+| `/` | Daybreak Journal 英文博客首页 |
+| `/api/status` | JSON 服务状态 |
+| `/api/routes` | JSON 路由列表 |
+| `/py`、`/py/` | 跳转至首页 |
+
+默认生成文件与运行目录：
+
+```text
+anytls/
+├── Caddyfile       # Caddy 和 AnyTLS 配置
+├── config.json     # 服务连接信息
+├── mihomo.yaml     # Mihomo 客户端配置
+├── app.log         # 脚本日志
+├── .local/bin/     # 默认下载的 Caddy 二进制文件
+└── caddy/          # Caddy 证书和运行数据
+```
+
+## 6. 常见问题
+
+| 现象 | 检查方法 |
+| --- | --- |
+| 网页正常，Mihomo 握手超时 | 检查节点是否拨到了平台的网页代理域名。改用面板的公网 IP 和实际 TCP 映射端口，或使用仅 DNS 的直连域名 |
+| `sni is required` | 检查启动的是带 SNI 兼容修复的当前脚本。给 `SNI` 填具体 DNS 名称后重启，例如纯 IP 模式填 `anytls.local` |
+| IP 网页的 HTTPS 显示证书警告 | Caddy 为 IP 默认使用本地 CA。按需信任这套 CA，或使用受信证书。Wispbyte 的普通 HTTP 回源可以继续使用平台提供的网页 HTTPS |
+| 重启后旧节点认证失败 | 如果之前留空了 `ANYTLS_PASSWORD`，随机密码会随进程重启而变化。固定新密码并重新导入生成的 YAML |
+| 平台分配的端口与 Mihomo 显示的端口不同 | `PORT` 填服务器监听端口，`PUBLIC_SERVER_PORT` 填平台公布的 TCP 映射端口 |
+
+文档结构参考 [free-py README](https://github.com/albertniu-art/free-py/blob/main/README.md)。配置字段和路径以本目录的 [anytls_wispbyte.py](./anytls_wispbyte.py) 为准。
