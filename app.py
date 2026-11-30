@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 # ============================================================
 # ---------- 密码配置 ----------
 # 启用 AnyTLS 时，留空会生成本次运行的随机密码。
-PASSWORD = ""
+PASSWORD = "9093965dcc74496a823ed207f9c3d4ff"
 # ---------- 部署模式 ----------
 # wispbyte：面板主端口同时接收 HTTP 网页回源、HTTPS 和 AnyTLS。
 # direct：Caddy 在同一个公网 TCP 端口提供 HTTPS 网页和 AnyTLS。
@@ -46,7 +46,8 @@ DOMAIN = ""
 SNI = "docs.microsoft.com"
 # ---------- 服务器端口+公网端口 ----------
 # PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
-PORT = ""
+# Orkestr平台公开8080，其他默认空即可
+PORT = "8080"
 PUBLIC_SERVER_PORT = ""
 # ---------- caddy日志级别 ----------
 # DEBUG、INFO、WARN、ERROR ，可以设置默认INFO
