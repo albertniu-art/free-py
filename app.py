@@ -497,8 +497,8 @@ def main():
     if not SNI:
         raise RuntimeError("请设置 ANYTLS_SNI，填写 TLS 证书覆盖的域名")
     # IP 模式不要求 DOMAIN，但仍需证书；IP 连接通过 SNI 使用证书域名。
-    write_b64_secret("TLS_CERT_B64", CERT_DIR / "fullchain.pem")
-    write_b64_secret("TLS_KEY_B64", CERT_DIR / "privkey.pem")
+    #  write_b64_secret("TLS_CERT_B64", CERT_DIR / "fullchain.pem")
+    #  write_b64_secret("TLS_KEY_B64", CERT_DIR / "privkey.pem")
     # ===== 备注：初始化端口和公网地址 =====
     port = get_listen_port()
     ipv4, ipv6 = detect_public_ips()
