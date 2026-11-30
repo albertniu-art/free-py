@@ -24,6 +24,8 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 # ============================================================
+# v2.0版本支持http页面与 ANYTLS 协议
+# ============================================================
 # 0. 用户配置区：所有需要修改的参数集中在这里
 # ============================================================
 # ---------- 密码配置 ----------
