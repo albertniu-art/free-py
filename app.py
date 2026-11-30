@@ -41,9 +41,9 @@ DEPLOYMENT = os.getenv("DEPLOYMENT", "wispbyte").strip().lower()
 ANYTLS_MODE = "ip"
 # ---------- 域名 + SNI 模式 ----------
 # domain：域名 + SNI 模式
-DOMAIN = ""
+DOMAIN = "free-py.orkestr.run"
 # SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 docs.microsoft.com 作为 SNI。
-SNI = "docs.microsoft.com"
+SNI = "free-py.orkestr.run"
 # ---------- 服务器端口+公网端口 ----------
 # PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
 # Orkestr平台公开8080，其他默认空即可
