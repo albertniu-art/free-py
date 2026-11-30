@@ -20,9 +20,27 @@ import urllib.parse
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
-SNI = "docs.microsoft.com"
+
+# ============================================================
+# 0. 用户配置区：所有需要修改的参数集中在这里
+# ============================================================
+# ---------- 密码配置 ----------
+# 留空：自动生成随机密码
 PASSWORD = ""
-ANYTLS_MODE = os.getenv("ANYTLS_MODE", "ip").strip().lower()
+# ---------- 连接模式 ----------
+# ip：纯 IP 模式
+ANYTLS_MODE = "ip"
+# domain：域名 + SNI 模式
+DOMAIN = ""
+# ---------- SNI ----------
+# 可修改
+SNI = "docs.microsoft.com"
+# ---------- caddy日志级别 ----------
+# DEBUG、INFO、WARN、ERROR ，可以设置默认INFO
+CADDY_LOG_LEVEL = "WARN"
+
+# ============================================================
+ANYTLS_MODE = os.getenv("ANYTLS_MODE", ANYTLS_MODE).strip().lower()
 SERVER_HOST = os.getenv("SERVER_HOST", "").strip()
 PUBLIC_SERVER_HOST = os.getenv("PUBLIC_SERVER_HOST", "").strip()
 PUBLIC_SERVER_PORT = os.getenv("PUBLIC_SERVER_PORT", "").strip()
@@ -33,7 +51,7 @@ LISTEN_HOST = os.getenv("LISTEN_HOST", "0.0.0.0").strip()
 WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1").strip()
 WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
 SNI = os.getenv("SNI", os.getenv("ANYTLS_SNI", SNI)).strip()
-DOMAIN = os.getenv("DOMAIN", "").strip()
+DOMAIN = os.getenv("DOMAIN", DOMAIN).strip()
 PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", PASSWORD)).strip()
 MIHOMO_SKIP_CERT_VERIFY = os.getenv("MIHOMO_SKIP_CERT_VERIFY", "true").strip().lower() in ("1", "true", "yes", "on")
 CADDY_IMAGE = os.getenv("CADDY_IMAGE", "ghcr.io/evaneonf/caddy-anytls").strip()
@@ -48,6 +66,15 @@ LOG_FILE = Path(os.getenv("LOG_FILE", str(DATA_DIR / "app.log"))).expanduser()
 CADDY_BIN = Path(os.getenv("CADDY_BIN", str(DATA_DIR / ".local/bin/caddy"))).expanduser()
 CADDY_DATA_DIR = Path(os.getenv("CADDY_DATA_DIR", str(DATA_DIR / "caddy"))).expanduser()
 CADDY_CONFIG_DIR = Path(os.getenv("CADDY_CONFIG_DIR", str(DATA_DIR / "caddy-config"))).expanduser()
+CADDY_LOG_LEVEL = os.getenv("CADDY_LOG_LEVEL", CADDY_LOG_LEVEL).upper() 
+if CADDY_LOG_LEVEL == "DEBUG":
+    log_config = "    debug\n"
+else:
+    log_config = f'''    log {{
+        level {CADDY_LOG_LEVEL}
+        output stderr
+    }}
+'''
 def resolve_path(path):
     path = Path(path)
     if not path.is_absolute():
@@ -304,20 +331,19 @@ def write_caddy_environment(listen_port):
     os.environ["ANYTLS_PASSWORD"] = ensure_password()
     os.environ["XDG_DATA_HOME"] = str(CADDY_DATA_DIR)
     os.environ["XDG_CONFIG_HOME"] = str(CADDY_CONFIG_DIR)
+
 def generate_caddyfile(listen_port):
     write_caddy_environment(listen_port)
     password_token = json.dumps(ensure_password(), ensure_ascii=False)
+    sni_token = json.dumps(SNI, ensure_ascii=False)
     content = f'''{{
+    {log_config}
     servers :{listen_port} {{
         listener_wrappers {{
             anytls {{
-                sni {SNI}
-                log_node_info true
-                node_host {DOMAIN}
-                node_port {listen_port}
-                node_sni {SNI}
-                node_insecure {"true" if MIHOMO_SKIP_CERT_VERIFY else "false"}
+                sni {sni_token}
                 user default {password_token}
+                log_node_info true
             }}
         }}
     }}
@@ -334,8 +360,8 @@ def generate_caddyfile(listen_port):
     temporary.replace(CADDYFILE)
     logger.info("Caddyfile 已自动生成：%s", CADDYFILE)
     logger.info("AnyTLS 与 HTTPS 网站共用端口：%s", listen_port)
-    logger.info("AnyTLS 节点信息日志已开启。")
     return CADDYFILE
+
 def get_server_host():
     if PUBLIC_SERVER_HOST:
         return PUBLIC_SERVER_HOST
@@ -658,6 +684,9 @@ def main():
         logger.info("Mihomo 配置：%s", MIHOMO_FILE)
         logger.info("JSON 配置：%s", CONFIG_FILE)
         logger.info("======================================")
+        logger.info("========== mihomo.yaml 配置开始 ==========")
+        print(MIHOMO_FILE.read_text(encoding="utf-8"), flush=True)
+        logger.info("========== mihomo.yaml 配置结束 ==========")
         supervise_caddy()
     except KeyboardInterrupt:
         logger.info("收到键盘中断。")
