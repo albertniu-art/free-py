@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 # ============================================================
 # ---------- 密码配置 ----------
 # 启用 AnyTLS 时，留空会生成本次运行的随机密码。
-PASSWORD = ""
+PASSWORD = "082d63eaa07817316df27c"
 # ---------- 部署模式 ----------
 # wispbyte：面板主端口同时接收 HTTP 网页回源、HTTPS 和 AnyTLS。
 # direct：Caddy 在同一个公网 TCP 端口提供 HTTPS 网页和 AnyTLS。
@@ -39,7 +39,7 @@ ANYTLS_MODE = "ip"
 # ---------- 域名 + SNI 模式 ----------
 # domain：域名 + SNI 模式
 DOMAIN = ""
-# SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 docs.microsoft.com 作为 SNI。
+# SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 anytls.local 或 docs.microsoft.com 作为 SNI。
 SNI = "docs.microsoft.com"
 # ---------- 服务器端口+公网端口 ----------
 # PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
@@ -502,31 +502,41 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_response_content(404, "404 Not Found", "text/plain; charset=utf-8")
     do_HEAD = do_GET
     def handle_index(self):
-        self.send_response_content(200, """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+        self.send_response_content(200, """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>向绿而行｜环保公益</title>
+<title>Daybreak Journal</title>
 <style>
-body{max-width:68rem;margin:auto;padding:1rem;background:#f4f3eb;color:#172d24;font:16px/1.7 system-ui,sans-serif}
-header,footer{padding:1rem 0}
-section{padding:clamp(2rem,8vw,6rem);border-radius:1rem;color:#f7f6ed;background:radial-gradient(ellipse at 100% 110%,#547652,transparent 58%),#143629}
-section p{margin:0;max-width:26rem}
-h1{margin:.5rem 0;font:700 clamp(2.5rem,8vw,5rem)/1.12 "Songti SC",SimSun,serif}
-h2{margin:2rem 0 .8rem}
-ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:1rem;margin:0;padding:0;list-style:none}
-li{padding:.75rem 0;border-top:1px solid #aebcaf}
-footer{margin-top:1.5rem;border-top:1px solid #aebcaf;font-size:.875rem}
+*{box-sizing:border-box}
+body{max-width:60rem;margin:auto;padding:0 clamp(1rem,4vw,3rem);background:#fff9f0;color:#482720;font:16px/1.7 system-ui,sans-serif}
+header,nav,footer{display:flex;flex-wrap:wrap;align-items:center;gap:1.25rem}
+header{justify-content:space-between;padding:1.25rem 0}
+header strong,h1,h2,h3{font-family:Georgia,serif;font-weight:500}
+header strong{font-size:1.4rem;color:#8c3126}
+nav,footer{font-size:.85rem}
 a{color:inherit;text-underline-offset:.25em}
-footer a+a{margin-left:1rem}
+a:hover{color:#a7402d}
+.hero{padding:clamp(2.25rem,7vw,5rem) clamp(1.25rem,6vw,4rem);border-radius:.4rem;background:radial-gradient(circle at 87% 38%,#f4b34f 0 2.7rem,transparent 2.75rem),linear-gradient(115deg,#ffebcf,#f8c8b0)}
+h1{max-width:9ch;margin:0;color:#752b25;font-size:clamp(3rem,8vw,5.7rem);line-height:.98;letter-spacing:-.045em}
+h2{margin:0 0 .75rem;font-size:1.8rem}
+h3{margin:0;font-size:1.35rem}
+p{max-width:56ch;margin:.5rem 0 0}
+.hero p{max-width:25ch}
+section{padding:1.8rem 0 0}
+article,footer{border-top:1px solid #dfc3ad}
+article{padding:.9rem 0}
+footer{margin-top:1.8rem;padding:1rem 0 1.5rem}
+@media(max-width:32rem){.hero{background:linear-gradient(115deg,#ffebcf,#f8c8b0)}}
 </style>
-<header><strong>向绿而行</strong></header>
-<main><section><p>环保公益倡导</p>
-<h1>让日常<br>更绿一点。</h1>
-<p>从今天能做到的一件事开始。</p></section>
-<h2>今天就能做的三件事</h2><ul>
-<li><strong>重复使用</strong><br>自带水杯和购物袋。</li>
-<li><strong>低碳出行</strong><br>短途步行或骑行，通勤多搭公交。</li>
-<li><strong>垃圾分类</strong><br>按当地指引投放和回收。</li></ul></main>
-<footer><a href="/api/status">状态 API</a><a href="/api/routes">路由 API</a></footer></html>""")
+<header><strong>Daybreak</strong><nav aria-label="Main"><a href="#journal">Journal</a><a href="#about">About</a></nav></header>
+<main>
+<div class="hero"><h1>A quieter start.</h1><p>A personal journal on mornings, making things, and beginning again.</p></div>
+<section id="journal"><h2>Journal</h2>
+<article><h3>Before the city wakes</h3><p>I take the same walk most mornings. The bakery lights come on first, then the buses start to run. For a few minutes, there is nothing to do but notice.</p></article>
+<article><h3>One good page</h3><p>When a project feels too big, I write one page by hand. A few clear sentences are usually enough to see where I want to go next.</p></article>
+</section>
+<section id="about"><h2>About</h2><p>I write here about the small routines that make room for creative work and the things I notice along the way.</p></section>
+</main>
+<footer><a href="/api/status">Status API</a><a href="/api/routes">Routes API</a></footer></html>""")
     def handle_status(self):
         data = {"status": "running", "service": "python-web", "web": "running", "mode": ANYTLS_MODE, "listen_port": os.getenv("LISTEN_PORT", ""), "web_port": WEB_PORT, "caddy_pid": caddy_process.pid if caddy_process else None, "timestamp": int(time.time())}
         self.send_response_content(200, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8")
@@ -734,3 +744,6 @@ def main():
         stop_all()
 if __name__ == "__main__":
     main()
+
+
+
