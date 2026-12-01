@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 # ============================================================
 # ---------- 密码配置 ----------
 # 启用 AnyTLS 时，留空会生成本次运行的随机密码。
-PASSWORD = "9093965dcc74496a823ed207f9c3d4ff"
+PASSWORD = "9093965dcc744207f9c3d4ff"
 # ---------- 部署模式 ----------
 # wispbyte：面板主端口同时接收 HTTP 网页回源、HTTPS 和 AnyTLS。
 # direct：Caddy 在同一个公网 TCP 端口提供 HTTPS 网页和 AnyTLS。
@@ -41,13 +41,13 @@ DEPLOYMENT = os.getenv("DEPLOYMENT", "wispbyte").strip().lower()
 ANYTLS_MODE = "ip"
 # ---------- 域名 + SNI 模式 ----------
 # domain：域名 + SNI 模式
-DOMAIN = "free-py.orkestr.run"
+DOMAIN = "albert.hostless.app"
 # SNI 必须是 DNS 名称。IP 模式通过 IP 拨号，默认用 DOMAIN 或 docs.microsoft.com 作为 SNI。
-SNI = "free-py.orkestr.run"
+SNI = "albert.hostless.app"
 # ---------- 服务器端口+公网端口 ----------
 # PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
 # Orkestr平台公开8080，其他默认空即可
-PORT = "8080"
+PORT = ""
 PUBLIC_SERVER_PORT = ""
 # ---------- caddy日志级别 ----------
 # DEBUG、INFO、WARN、ERROR ，可以设置默认INFO
