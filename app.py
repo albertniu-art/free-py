@@ -699,7 +699,8 @@ def supervise_caddy():
 def stop_all(signum=None, frame=None):
     if shutdown_event.is_set():
         return
-    logger.info("收到退出信号，正在关闭服务...")
+    signal_name = signal.Signals(signum).name
+    logger.warning("收到退出信号: %s (%s)，正在关闭服务...",signal_name,signum)
     shutdown_event.set()
     stop_web_server()
     stop_caddy()
