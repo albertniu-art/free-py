@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 # ============================================================
 # ---------- 密码配置 ----------
 # 启用 AnyTLS 时，留空会生成本次运行的随机密码。
-PASSWORD = "9093965dcc744207f9c3d4ff"
+PASSWORD = ""
 # ---------- 部署模式 ----------
 # wispbyte：面板主端口同时接收 HTTP 网页回源、HTTPS 和 AnyTLS。
 # direct：Caddy 在同一个公网 TCP 端口提供 HTTPS 网页和 AnyTLS。
@@ -46,7 +46,6 @@ DOMAIN = ""
 SNI = "docs.microsoft.com"
 # ---------- 服务器端口+公网端口 ----------
 # PORT 为 Wispbyte 主分配端口。PUBLIC_SERVER_PORT 为 AnyTLS 的公网 TCP 端口。
-# Orkestr平台公开8080，其他默认空即可
 PORT = ""
 PUBLIC_SERVER_PORT = ""
 # ---------- caddy日志级别 ----------
@@ -69,13 +68,12 @@ WEB_ORIGIN_CERT = os.getenv("WEB_ORIGIN_CERT", "").strip()
 WEB_ORIGIN_KEY = os.getenv("WEB_ORIGIN_KEY", "").strip()
 DOMAIN = os.getenv("DOMAIN", DOMAIN).strip()
 SNI = (os.getenv("SNI") or os.getenv("ANYTLS_SNI") or SNI).strip()
-PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", PASSWORD)).strip()
+PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", os.getenv("PW", PASSWORD))).strip()
 MIHOMO_SKIP_CERT_VERIFY = os.getenv("MIHOMO_SKIP_CERT_VERIFY", "true").strip().lower() in ("1", "true", "yes", "on")
 PRINT_MIHOMO_CONFIG = os.getenv("PRINT_MIHOMO_CONFIG", "true").strip().lower() in ("1", "true", "yes", "on")
 CADDY_IMAGE = os.getenv("CADDY_IMAGE", "ghcr.io/evaneonf/caddy-anytls").strip()
 CADDY_IMAGE_TAG = os.getenv("CADDY_IMAGE_TAG", "latest").strip()
-# BASE_DIR = Path(__file__).resolve().parent
-BASE_DIR = Path(os.getenv("ENV_BASE_DIR", str(Path(__file__).resolve().parent)).strip()).expanduser()
+BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "anytls"))).expanduser()
 CERT_DIR = Path(os.getenv("CERT_DIR", str(BASE_DIR / "certs"))).expanduser()
 CADDYFILE = Path(os.getenv("CADDYFILE", str(DATA_DIR / "Caddyfile"))).expanduser()
@@ -699,8 +697,7 @@ def supervise_caddy():
 def stop_all(signum=None, frame=None):
     if shutdown_event.is_set():
         return
-    signal_name = signal.Signals(signum).name
-    logger.warning("收到退出信号: %s (%s)，正在关闭服务...",signal_name,signum)
+    logger.info("收到退出信号，正在关闭服务...")
     shutdown_event.set()
     stop_web_server()
     stop_caddy()
@@ -750,7 +747,3 @@ def main():
         stop_all()
 if __name__ == "__main__":
     main()
-
-
-
-
