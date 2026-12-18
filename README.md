@@ -215,10 +215,10 @@ PW → ANYTLS_PASSWORD → PASSWORD（环境变量）→ 脚本中的 PASSWORD
 | `WEB_ORIGIN_CERT` / `WEB_ORIGIN_KEY` | 空 | 须成对填写证书链与私钥文件路径 |
 | `MIHOMO_SKIP_CERT_VERIFY` | `true` | 默认跳过服务器身份校验。配置受信任证书或信任本地 CA 后建议设为 `false` |
 | `PRINT_MIHOMO_CONFIG` | `false` | 开启后会把包含密码的完整 YAML 打到日志 |
-| `CADDY_BIN` | `DATA_DIR/.local/bin/caddy` | 可指定已有的 Caddy 可执行文件，Docker 镜像已设置此项 |
+| `CADDY_BIN` | `APP_PATH/.local/bin/caddy` | 可指定已有的 Caddy 可执行文件，Docker 镜像已设置此项 |
 | `CADDY_IMAGE` / `CADDY_IMAGE_TAG` | `ghcr.io/evaneonf/caddy-anytls` / `latest` | 脚本下载预编译文件时使用。Docker 构建使用 Dockerfile 中的镜像地址 |
 | `CADDY_LOG_LEVEL` / `LOG_LEVEL` | `ERROR` / `INFO` | 分别控制 Caddy 和 Python 日志 |
-| `APP_PATH` / `DATA_DIR` | 系统临时目录 / `APP_PATH/anytls-<UID>` | 建议需要持久化时显式指定独立的 `DATA_DIR` |
+| `APP_PATH` / `DATA_DIR` | 设置 APP_PATH 即可直接使用该目录 | 建议需要持久化时显式指定独立的 `DATA_DIR` |
 
 <a id="api"></a>
 ## 5. 页面、API 和运行文件
@@ -279,10 +279,38 @@ curl -fsS -H "Authorization: Bearer ${PW}" "$BASE_URL/api/mihomo.json"
 
 ### 运行文件
 
-默认目录通常是 Linux 下的 `/tmp/anytls-<UID>/`。例如进程 UID 为 1000 时，默认目录是 `/tmp/anytls-1000/`。
+两个入口都建议只设置一个运行根目录，例如：
+
+```dotenv
+APP_PATH=/data/daybreak
+```
+
+- `APP_PATH` 就是实际运行根目录。设为 `/data/daybreak` 时，默认配置为 `/data/daybreak/config.json` 和 `/data/daybreak/mihomo.yaml`，不会再增加用户编号子目录。
+- 单项变量优先，绝对路径原样使用，相对路径从 `APP_PATH` 起算。单项变量未设置、为空或只有空格时，使用根目录内的默认位置。
+- 根目录别名依次为 `APP_PATH → APP-PATH → app-path → BASE_PATH → BASEPATH → BASE_DIR`。仅设置旧变量 `DATA_DIR` 时，它也可作为根目录。若两者都设置，`DATA_DIR` 只控制子进程工作目录和 FastAPI 服务锁，未指定的文件仍跟随 `APP_PATH`。
+- 运行时临时目录和缓存默认是 `APP_PATH/tmp` 和 `APP_PATH/cache`，也能用 `TEMP_DIR` 和 `CACHE_DIR` 单独指定。
+- 可分别覆盖 `CERT_DIR`、`CADDYFILE`、`CONFIG_FILE`、`MIHOMO_FILE`、`LOG_FILE`、`CADDY_BIN`、`CADDY_DATA_DIR`、`CADDY_CONFIG_DIR`。外部证书和密钥路径仍可通过 `WEB_ORIGIN_CERT` 和 `WEB_ORIGIN_KEY` 成对指定。
+- `CADDY_BIN` 指向现有文件时优先使用并检查模块。文件不存在时，脚本在指定位置创建父目录并下载。Docker 默认提供 `/usr/local/bin/caddy`，若要使用运行目录内的自动下载版本，将 `CADDY_BIN` 设为空。平台构建命令、系统 Python 环境及源码位置不受此设置控制。
+
+例如仅将日志和节点配置文件放到其他位置，其余沿用默认目录：
+
+```dotenv
+APP_PATH=/data/daybreak
+LOG_FILE=/var/log/daybreak/app.log
+MIHOMO_FILE=exports/mihomo.yaml
+```
+
+上例中日志写入 `/var/log/daybreak/app.log`，YAML 写入 `/data/daybreak/exports/mihomo.yaml`。请确保运行用户能写入指定目录，并妥善保护含节点密码的文件。
+
+- 登录 `/api/status` 查看 `base_dir`、`data_dir` 和 `caddy_path`。更换根目录不会自动迁移原配置、证书或缓存。
+
+完全未设置根目录和 DATA_DIR 时，保留原有私有目录，通常是 Linux 下的 `/tmp/anytls-<UID>/`。例如进程 UID 为 1000 时，默认目录是 `/tmp/anytls-1000/`。
 
 ```text
-DATA_DIR/
+APP_PATH/
+├── tmp/               下载镜像层、pip 临时目录
+├── cache/             pip 缓存和 main.py 自动安装的依赖
+├── service.lock       main.py 后台进程锁
 ├── Caddyfile          Caddy 监听、证书和节点配置
 ├── config.json        服务地址、密码、端口和文件路径
 ├── mihomo.yaml        启动时生成的客户端配置
@@ -292,7 +320,7 @@ DATA_DIR/
 └── caddy-config/      Caddy 配置目录
 ```
 
-运行目录须由当前用户拥有，组用户和其他用户不能拥有写权限。临时目录可能随实例重建而清空。需要保留证书时，请将 `DATA_DIR` 指向持久化目录。不要把运行文件、私钥或含真实密码的环境文件提交到 Git。
+建议使用当前用户独占的可写目录，避免共享临时目录中的同名文件冲突。临时目录可能随实例重建而清空。需要保留证书时，请将 `APP_PATH` 指向持久化目录。不要把运行文件、私钥或含真实密码的环境文件提交到 Git。
 
 <a id="faq"></a>
 ## 6. 常见问题
@@ -312,3 +340,7 @@ DATA_DIR/
 | 修改 `main.py` 后 Docker 行为没变 | 重新构建镜像并用 `-e START_FILE=main.py` 启动新容器 |
 
 排查时先确认启动命令，再检查 `/api/status`。分享诊断信息时，请隐去真实密码、授权头、私钥和完整客户端配置。
+
+### Caddy 权限诊断
+
+登录 /api/status 后，若 binary 阶段报告 PermissionError，查看 operation、errno、path 和 target。check_execute 或 execute 表示需要检查文件执行权限、挂载选项或平台子进程策略。write、replace、remove 或 chmod 表示相应文件操作受限。源文件位置由 source_line 标明。显式指定的现有 CADDY_BIN 不能通过检查时，程序会保留原文件并报告错误。仅 main.py 提供以上诊断。
