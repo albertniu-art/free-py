@@ -81,17 +81,74 @@ MIHOMO_SKIP_CERT_VERIFY = os.getenv("MIHOMO_SKIP_CERT_VERIFY", "true").strip().l
 PRINT_MIHOMO_CONFIG = os.getenv("PRINT_MIHOMO_CONFIG", "false").strip().lower() in ("1", "true", "yes", "on")
 CADDY_IMAGE = os.getenv("CADDY_IMAGE", "ghcr.io/evaneonf/caddy-anytls").strip()
 CADDY_IMAGE_TAG = os.getenv("CADDY_IMAGE_TAG", "latest").strip()
-BASE_DIR = Path(os.getenv("APP_PATH") or tempfile.gettempdir()).expanduser().resolve()
-DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / f"anytls-{os.getuid()}"))).expanduser()
-CERT_DIR = Path(os.getenv("CERT_DIR", str(DATA_DIR / "certs"))).expanduser()
-CADDYFILE = Path(os.getenv("CADDYFILE", str(DATA_DIR / "Caddyfile"))).expanduser()
-CONFIG_FILE = Path(os.getenv("CONFIG_FILE", str(DATA_DIR / "config.json"))).expanduser()
-MIHOMO_FILE = Path(os.getenv("MIHOMO_FILE", str(DATA_DIR / "mihomo.yaml"))).expanduser()
-LOG_FILE = Path(os.getenv("LOG_FILE", str(DATA_DIR / "app.log"))).expanduser()
-CADDY_BIN = Path(os.getenv("CADDY_BIN", str(DATA_DIR / ".local/bin/caddy"))).expanduser()
-CADDY_DATA_DIR = Path(os.getenv("CADDY_DATA_DIR", str(DATA_DIR / "caddy"))).expanduser()
-CADDY_CONFIG_DIR = Path(os.getenv("CADDY_CONFIG_DIR", str(DATA_DIR / "caddy-config"))).expanduser()
-CADDY_LOG_LEVEL = os.getenv("CADDY_LOG_LEVEL", CADDY_LOG_LEVEL).upper()
+# Explicit file paths win. APP_PATH is the actual root, not its parent.
+_root = next((os.environ[key].strip() for key in
+              ("APP_PATH", "APP-PATH", "app-path", "BASE_PATH", "BASEPATH", "BASE_DIR")
+              if os.environ.get(key, "").strip()), "")
+_data = os.getenv("DATA_DIR", "").strip()
+_default_root = Path(tempfile.gettempdir()) / f"anytls-{os.getuid()}"
+BASE_DIR = Path(_root or _data or _default_root).expanduser().resolve()
+BASE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def resolve_path(path):
+    """Resolve explicit relative paths against APP_PATH, as in the original scripts."""
+    return (BASE_DIR / Path(path).expanduser()).resolve()
+
+
+def default_path(parent, relative):
+    target = parent / relative
+    if not target.resolve().is_relative_to(parent):
+        raise ValueError(f"默认路径 {target} 超出 {parent}，请检查符号链接")
+    # A sticky shared root such as /tmp must not supply another user's files.
+    if parent.stat().st_mode & 0o022:
+        if not parent.stat().st_mode & 0o1000:
+            raise RuntimeError("请使用私有目录或带 sticky 位的临时目录")
+        first = parent / Path(relative).parts[0]
+        if first.is_symlink() or (first.exists() and
+                (first.stat().st_uid != os.getuid() or first.stat().st_mode & 0o022)):
+            raise RuntimeError(f"请使用私有 APP_PATH，路径不安全：{first}")
+        if Path(relative).parent != Path("."):
+            first.mkdir(mode=0o700, exist_ok=True)
+    return target.resolve()
+
+
+DATA_DIR = resolve_path(_data) if _root and _data else BASE_DIR
+DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def output_path(key, default):
+    value = os.getenv(key, "").strip()
+    return resolve_path(value) if value else default_path(BASE_DIR, default)
+
+
+CERT_DIR = output_path("CERT_DIR", "certs")
+CADDYFILE = output_path("CADDYFILE", "Caddyfile")
+CONFIG_FILE = output_path("CONFIG_FILE", "config.json")
+MIHOMO_FILE = output_path("MIHOMO_FILE", "mihomo.yaml")
+LOG_FILE = output_path("LOG_FILE", "app.log")
+CADDY_DATA_DIR = output_path("CADDY_DATA_DIR", "caddy")
+CADDY_CONFIG_DIR = output_path("CADDY_CONFIG_DIR", "caddy-config")
+TEMP_DIR = output_path("TEMP_DIR", "tmp")
+CACHE_DIR = output_path("CACHE_DIR", "cache")
+CADDY_BIN = output_path("CADDY_BIN", ".local/bin/caddy")
+EXTERNAL_CADDY = not CADDY_BIN.is_relative_to(BASE_DIR)
+for directory in (CERT_DIR, CADDYFILE.parent, CONFIG_FILE.parent, MIHOMO_FILE.parent,
+                  LOG_FILE.parent, CADDY_DATA_DIR, CADDY_CONFIG_DIR, TEMP_DIR, CACHE_DIR):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+if not CADDY_BIN.exists():
+    CADDY_BIN.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def child_env(env=None):
+    result = (os.environ if env is None else env).copy()
+    result.update(TMPDIR=str(TEMP_DIR), TEMP=str(TEMP_DIR), TMP=str(TEMP_DIR),
+                  XDG_CACHE_HOME=str(CACHE_DIR), PIP_CACHE_DIR=str(CACHE_DIR / "pip"),
+                  XDG_DATA_HOME=str(CADDY_DATA_DIR), XDG_CONFIG_HOME=str(CADDY_CONFIG_DIR),
+                  PYTHONPYCACHEPREFIX=str(CACHE_DIR / "pycache"))
+    return result
+
+
 if CADDY_LOG_LEVEL == "DEBUG":
     log_config = "    debug\n"
 else:
@@ -102,27 +159,9 @@ else:
 '''
 
 
-def resolve_path(path):
-    path = Path(path)
-    if not path.is_absolute():
-        path = BASE_DIR / path
-    return path.resolve()
-DATA_DIR = resolve_path(DATA_DIR)
-CERT_DIR = resolve_path(CERT_DIR)
-CADDYFILE = resolve_path(CADDYFILE)
-CONFIG_FILE = resolve_path(CONFIG_FILE)
-MIHOMO_FILE = resolve_path(MIHOMO_FILE)
-LOG_FILE = resolve_path(LOG_FILE)
-CADDY_BIN = resolve_path(CADDY_BIN)
-CADDY_DATA_DIR = resolve_path(CADDY_DATA_DIR)
-CADDY_CONFIG_DIR = resolve_path(CADDY_CONFIG_DIR)
-DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-if DATA_DIR.stat().st_uid != os.getuid() or DATA_DIR.stat().st_mode & 0o022:
-    raise RuntimeError("请指定自己拥有且其他用户不可写的 DATA_DIR")
-for directory in (DATA_DIR, CERT_DIR, CADDYFILE.parent, CADDY_BIN.parent, CADDY_DATA_DIR, CADDY_CONFIG_DIR):
-    directory.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s [%(levelname)s] %(message)s", handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(LOG_FILE, encoding="utf-8")])
 logger = logging.getLogger("anytls-app")
+logger.info("运行根目录 %s，数据目录 %s，Caddy %s", BASE_DIR, DATA_DIR, CADDY_BIN)
 caddy_process = None
 web_server = None
 web_thread = None
@@ -162,7 +201,7 @@ def run_command(command, env=None, cwd=None, timeout=None, label="命令"):
     command = list(map(str, command))
     logger.info("%s：%s", label, " ".join(command))
     try:
-        result = subprocess.run(command, cwd=str(cwd) if cwd else None, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        result = subprocess.run(command, cwd=str(cwd or DATA_DIR), env=child_env(env), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         output = exc.stdout or ""
         if isinstance(output, bytes):
@@ -352,14 +391,22 @@ def sha256_file(path):
 
 
 def download_prebuilt_caddy():
-    if CADDY_BIN.exists() and os.access(CADDY_BIN, os.X_OK):
+    if CADDY_BIN.exists():
+        if not os.access(CADDY_BIN, os.X_OK):
+            raise PermissionError(13, "Caddy 文件没有执行权限", str(CADDY_BIN))
         try:
             modules = run_command([CADDY_BIN, "list-modules"], timeout=30, label="检查现有 Caddy 模块")
             if "anytls" in modules.lower():
                 logger.info("已找到可用的预编译 Caddy AnyTLS。")
                 return CADDY_BIN
+            if os.getenv("CADDY_BIN", "").strip():
+                raise RuntimeError("指定的 CADDY_BIN 缺少 AnyTLS 模块")
             logger.warning("现有 Caddy 不包含 AnyTLS 模块，将重新下载。")
+        except PermissionError:
+            raise
         except Exception as exc:
+            if os.getenv("CADDY_BIN", "").strip():
+                raise
             logger.warning("现有 Caddy 检查失败，将重新下载：%s", exc)
     repository = CADDY_IMAGE.removeprefix("ghcr.io/").strip("/")
     if "/" not in repository:
@@ -369,7 +416,7 @@ def download_prebuilt_caddy():
     token = get_registry_token(repository)
     manifest = get_image_manifest(repository, CADDY_IMAGE_TAG, token, arch)
     headers = {"Authorization": f"Bearer {token}"}
-    temporary_layer = DATA_DIR / "caddy-image-layer.tmp"
+    temporary_layer = TEMP_DIR / "caddy-image-layer.tmp"
     extracted = False
     extracted_layers = []
     empty_layer_digest = "sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1"
@@ -545,13 +592,15 @@ def check_caddy_binary():
     if not CADDY_BIN.is_file():
         raise RuntimeError(f"Caddy 路径不是文件：{CADDY_BIN}")
     if not os.access(CADDY_BIN, os.X_OK):
+        if EXTERNAL_CADDY:
+            raise PermissionError(13, "外部 Caddy 不可执行", str(CADDY_BIN))
         CADDY_BIN.chmod(CADDY_BIN.stat().st_mode | 0o111)
     return CADDY_BIN
 
 
 def validate_caddyfile():
     command = [check_caddy_binary(), "validate", "--config", CADDYFILE, "--adapter", "caddyfile"]
-    run_command(command, env=os.environ.copy(), cwd=BASE_DIR, timeout=60, label="验证 Caddyfile")
+    run_command(command, env=os.environ.copy(), cwd=DATA_DIR, timeout=60, label="验证 Caddyfile")
     logger.info("Caddy 配置验证通过。")
 ROUTES = {
     "/": ("朝汐 · Daybreak Journal", "html"),
@@ -682,6 +731,7 @@ class WebRoutes:
             return self.respond_json(dict(status="running" if running else "starting",
                 service="anytls-web", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT,
                 listen_port=os.getenv("LISTEN_PORT"), web_port=WEB_PORT,
+                base_dir=str(BASE_DIR), data_dir=str(DATA_DIR), caddy_path=str(CADDY_BIN),
                 caddy_pid=proc.pid if running else None, timestamp=int(time.time())))
         if not running:
             return self.respond_json({"status": "not_ready"}, 503)
@@ -896,7 +946,7 @@ def start_caddy():
     env["XDG_DATA_HOME"] = str(CADDY_DATA_DIR)
     env["XDG_CONFIG_HOME"] = str(CADDY_CONFIG_DIR)
     try:
-        caddy_process = subprocess.Popen(command, cwd=str(BASE_DIR), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        caddy_process = subprocess.Popen(command, cwd=str(DATA_DIR), env=child_env(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     except OSError as exc:
         raise RuntimeError(f"Caddy 启动失败：{exc}") from exc
     logger.info("Caddy 已启动，PID：%s", caddy_process.pid)
