@@ -11,6 +11,14 @@
 <a id="quickstart"></a>
 ## 1. 快速开始
 
+### FastAPI 异步启动
+
+使用 `python3 main.py` 或 `uvicorn main:app --workers 1 --lifespan on`。Docker 需设置 `START_FILE=main.py`。程序启动时立即创建后台线程，无需先访问网页。端口选择和密码检查仍在启动阶段完成。后台负责地址探测、Caddy 检查和下载、配置验证、启动与重试。默认共享模式下 HTTP 可先响应，直连 HTTPS 和 AnyTLS 仍需等 Caddy 就绪。
+
+登录后打开 `/api/status`。`starting` 表示正在初始化，`retrying` 表示失败后正在等待重试，`running` 表示进程已通过本地 TCP 监听检查。`inactive` 表示未运行 lifespan。`stage` 标识当前步骤，`detail` 提供提示。重试间隔从 3 秒逐步增加至 60 秒。Mihomo 接口在本地监听就绪前返回 HTTP 503，避免误发尚不可用的配置。公网连通性需另行测试。
+
+本次异步调整仅适用于 main.py。原生 app.py 保持原启动顺序。
+
 ### 先选一种启动方式
 
 | 目标 | 启动命令 | 能用的功能 |
@@ -215,7 +223,7 @@ PW → ANYTLS_PASSWORD → PASSWORD（环境变量）→ 脚本中的 PASSWORD
 
 ### 浏览器登录
 
-打开首页，滑到最下方，点击右侧 **`···`**。浏览器弹出 HTTP Basic 验证框后，用户名填 **`admin`**，密码填实际生效的节点密码。登录后点击「复制链接」只会复制 URL，其他设备打开时仍需验证。
+打开首页，滑到最下方，点击右侧 **`···`**。通过可信 HTTPS 打开轻量登录页，直接输入节点密码。登录 Cookie 仅通过安全连接发送，30 分钟后或程序重启后失效。API 仍支持 Basic（用户名 admin）和 Bearer。登录后点击「复制链接」只会复制 URL，其他设备打开时仍需验证。
 
 > **请通过可信 HTTPS 访问管理页面和接口。** 入口位置不提供访问保护。JSON 和 YAML 包含可直接使用的节点密码，请勿把返回内容贴入公开仓库、截图或工单。
 
