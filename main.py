@@ -564,6 +564,57 @@ ROUTES = {
     "/docs": ("接口说明", "html"),
 }
 
+import hmac
+from http.cookies import SimpleCookie, CookieError
+
+SESSION_KEY = secrets.token_bytes(32)
+LOGIN = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>朝汐 · 登录</title>
+<style>
+body{margin:0;min-height:100svh;display:grid;place-items:center;background:#fff6e7;color:#521c17;font:16px/1.6 system-ui}
+main{width:min(84%,340px)}a{color:#912c18}h1{font:36px serif}input,button{display:block;font:inherit;width:100%;box-sizing:border-box;padding:12px;border:1px solid #ccaa92;border-radius:6px;margin:10px 0 16px}button{color:white;background:#9e2818;border:0;cursor:pointer}p{min-height:3em;color:#8e2418}
+</style><main><a href="/">← 朝汐</a><h1>管理登录</h1>
+<form id="form" method="post"><label>节点密码<input required type="password" id="pw" autocomplete="current-password"></label>
+<button id="go">登录</button><p role="status" id="msg"></p></form></main>
+<script>
+const form=document.querySelector('#form'), pw=document.querySelector('#pw'), go=document.querySelector('#go'), msg=document.querySelector('#msg');
+if(location.search==='?session=1')msg.textContent='请允许本站使用 Cookie 后重新登录。';
+if(!window.isSecureContext){go.disabled=true;msg.textContent='请使用可信 HTTPS 或本机地址登录。'}
+form.onsubmit=async e=>{
+ e.preventDefault();if(go.disabled)return;
+ go.disabled=true;msg.textContent='验证中…';
+ const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),8000);
+ try{
+  const key=btoa(String.fromCharCode(...new TextEncoder().encode('admin:'+pw.value)));
+  const r=await fetch('/links',{headers:{Authorization:'Basic '+key,'X-Daybreak-Login':'1'},signal:controller.signal});
+  if(!r.ok){msg.textContent=r.status===401?'密码错误，请重试。':'登录失败，请检查服务。';return}
+  location.replace('/links?session=1');
+ }catch{msg.textContent='连接超时或网络异常，请重试。'}
+ finally{clearTimeout(timer);pw.value='';go.disabled=false}
+}
+</script></html>"""
+
+
+def signature(expiry):
+    return hmac.new(SESSION_KEY, expiry.encode(), "sha256").hexdigest()
+
+
+def valid_session(headers):
+    try:
+        jar = SimpleCookie()
+        jar.load(headers.get("Cookie", ""))
+        expiry, mac = jar["__Host-daybreak"].value.split(".", 1)
+        return int(expiry) > time.time() and secrets.compare_digest(signature(expiry), mac)
+    except (KeyError, ValueError, TypeError, CookieError):
+        return False
+
+
+def login_cookie():
+    expiry = str(int(time.time()) + 1800)
+    return f"__Host-daybreak={expiry}.{signature(expiry)}; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict"
+
+
 PANEL = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>服务入口 · Daybreak</title>
@@ -573,7 +624,7 @@ a{color:#752b25}li{padding:1rem 0;border-bottom:1px solid #dfc3ad;display:flex;f
 ul{padding:0}button{color:inherit;background:#ffebcf;border:0;border-radius:.4rem;padding:.4rem .9rem;cursor:pointer}
 code{font-size:.9rem}p{font-size:.9rem}
 </style><a href="/">← Daybreak</a><h1>服务入口</h1>
-<p>所有接口使用 GET。复制的链接不含凭据，访问时需使用 HTTP Basic 登录或发送 Authorization: Bearer &lt;PW&gt;。请通过可信 HTTPS 访问。</p>
+<p>登录有效期 30 分钟。复制的链接不含凭据，脚本请求可使用 HTTP Basic 或发送 Authorization: Bearer &lt;PW&gt;。请通过可信 HTTPS 访问。</p>
 <ul>""" + "".join(
     f'<li><a href="{path}">{name} <code>{path}</code></a><button>复制链接</button></li>'
     for path, (name, kind) in ROUTES.items() if kind != "html"
@@ -610,7 +661,14 @@ class WebRoutes:
             return self.handle_index()
         if path not in ROUTES:
             return self.respond_json({"error": "not_found"}, 404)
-        if not self.authorized():
+        self.login_action = self.headers.get("X-Daybreak-Login", "") if path == "/links" else ""
+        self.set_session = False
+        if path == "/links" and not self.login_action and not self.headers.get("Authorization") and "text/html" in self.headers.get("Accept", "") and not valid_session(self.headers):
+            return self.send_response_content(200, LOGIN)
+        if self.login_action == "1" and self.authorized():
+            self.set_session = True
+            return self.respond_json({"ok": True})
+        if not self.authorized() and (self.headers.get("Authorization") or not valid_session(self.headers)):
             return self.respond_json({"error": "unauthorized"}, 401)
         if path in ("/links", "/docs"):
             return self.send_response_content(200, PANEL)
@@ -619,14 +677,17 @@ class WebRoutes:
                 "routes": [{"name": name, "path": p, "type": kind}
                            for p, (name, kind) in ROUTES.items()]})
         proc = caddy_process
-        running = proc is not None and proc.poll() is None
+        snapshot = state
+        running = snapshot["status"] == "running" and proc is not None and proc.poll() is None
+        if snapshot["status"] == "running" and not running:
+            snapshot = dict(status="retrying", stage="process", detail="Caddy 已退出，等待重启")
         if path == "/api/status":
-            return self.respond_json(dict(status="running" if running else "starting",
+            return self.respond_json(dict(snapshot,
                 service="fastapi-anytls", entry="script" if STANDALONE else "asgi", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT,
                 listen_port=os.getenv("LISTEN_PORT"), web_port=WEB_PORT,
                 caddy_pid=proc.pid if running else None, timestamp=int(time.time())))
         if not running:
-            return self.respond_json({"status": "not_ready"}, 503)
+            return self.respond_json({**snapshot, "status": "not_ready", "service_status": snapshot["status"], "check": "/api/status"}, 503)
         if path == "/api/mihomo.json":
             return self.respond_json(mihomo_node(int(os.environ["LISTEN_PORT"])))
         if path == "/api/mihomo":
@@ -686,7 +747,6 @@ header{height:78px}.brand{font-size:18px;gap:7px}.brand svg{width:30px}nav{font-
 <linearGradient id="shade"><stop stop-color="#660c20" stop-opacity=".78"/><stop offset=".57" stop-color="#ab0c0c" stop-opacity="0"/></linearGradient>
 <linearGradient id="water" x2="0" y2="1"><stop stop-color="#fd7b23"/><stop offset=".46" stop-color="#ce351c"/><stop offset="1" stop-color="#5b0c19"/></linearGradient>
 <linearGradient id="disc" x2="0" y2="1"><stop stop-color="#fffbd4"/><stop offset="1" stop-color="#ffd545"/></linearGradient>
-<filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="3" stitchTiles="stitch"/></filter>
 </defs>
 <path fill="url(#sky)" d="M0 0H1440V900H0Z"/>
 <ellipse cx="1060" cy="493" rx="640" ry="590" fill="url(#halo)"/>
@@ -701,7 +761,6 @@ header{height:78px}.brand{font-size:18px;gap:7px}.brand svg{width:30px}nav{font-
 <path fill="#370e18" d="M0 681L132 707 208 748 282 754 356 781 510 812 588 846 775 900H0ZM1440 756L1339 790 1207 846 1107 874 936 900H1440Z"/>
 <g fill="none" stroke="#7d2614" stroke-width="3" stroke-linecap="round">
 <path d="M778 368q15 -1 23 9q4 -14 20 -20M844 323q10 1 15 7q5 -11 15 -12M736 338q9 0 15 6q2 -8 10 -11"/></g>
-<path filter="url(#grain)" d="M0 0H1440V900H0Z" opacity=".09"/>
 </svg>
 <div class="wrap"><header><a class="brand" href="#top"><svg width="39" height="30" viewBox="0 0 40 30" aria-hidden="true"><path fill="currentColor" d="M4 17a16 16 0 1 1 32 0Z"/><path stroke="currentColor" stroke-width="2" d="M0 21H40M6 26H34"/></svg>Daybreak</a><nav><a href="#journal">手记</a><a href="#about">关于</a></nav></header>
 <div class="intro"><small>DAYBREAK JOURNAL</small><h1>朝汐</h1><p>记下海边醒来的每一个清晨。</p></div>
@@ -775,7 +834,83 @@ def select_node_port():
             return port
 
 
-def initialize():
+state = dict(status="inactive", stage="lifespan", detail="请使用 main:app 并开启 ASGI lifespan")
+
+
+def report(status, stage, detail, **fields):
+    global state
+    state = dict(status=status, stage=stage, detail=detail, **fields)
+    logger.info("%s / %s: %s", status, stage, detail)
+
+
+def background_service(port):
+    delay = 3
+    initialized = False
+    while not shutdown_event.is_set():
+        stage = "address"
+        try:
+            if not initialized:
+                report("starting", stage, "正在确认节点地址")
+                ensure_host_config()
+                stage = "binary"
+                report("starting", stage, "正在检查或下载 Caddy")
+                download_prebuilt_caddy()
+                if shutdown_event.is_set():
+                    break
+                stage = "config"
+                report("starting", stage, "正在生成和验证配置")
+                generate_caddyfile(port)
+                validate_caddyfile()
+                generate_configs(port)
+                if PRINT_MIHOMO_CONFIG:
+                    print(runtime_yaml, flush=True)
+                initialized = True
+            if shutdown_event.is_set():
+                break
+            stage = "launch"
+            report("starting", stage, "正在启动 Caddy")
+            proc = start_caddy()
+            threading.Thread(target=monitor_caddy_output, args=(proc,), daemon=True).start()
+            stage = "listen"
+            address = (("127.0.0.1", web_server.tls_port) if web_server else
+                       ("127.0.0.1" if LISTEN_HOST == "0.0.0.0" else LISTEN_HOST, port))
+            deadline = time.monotonic() + 30
+            while proc.poll() is None and not shutdown_event.is_set():
+                try:
+                    with socket.create_connection(address, timeout=0.4):
+                        break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Caddy 监听超时")
+                    shutdown_event.wait(0.15)
+            if shutdown_event.is_set():
+                break
+            if proc.poll() is None:
+                stage = "process"
+                report("running", stage, "Caddy 已在本机监听")
+                started = time.monotonic()
+                while proc.poll() is None and not shutdown_event.wait(0.4):
+                    if time.monotonic() - started > 30:
+                        delay = 3
+            if shutdown_event.is_set():
+                break
+            detail = f"Caddy 退出，退出码 {proc.returncode}，请查看 Caddy 日志"
+        except Exception as exc:
+            hints = {"address": "检查 PUBLIC_SERVER_HOST、DOMAIN 和 SNI",
+                     "binary": "检查 CADDY_BIN、Linux 架构、GHCR 网络和执行权限",
+                     "config": "检查 Caddyfile、证书路径和目录权限",
+                     "launch": "检查进程执行权限和 Caddy 路径",
+                     "listen": "检查监听地址、端口占用和 Caddy 日志"}
+            detail = type(exc).__name__ + "，" + hints.get(stage, "检查 Caddy 日志")
+            logger.error("Caddy 初始化失败 (%s): %s", stage, exc)
+        stop_caddy()
+        report("retrying", stage, detail, retry_in_seconds=delay)
+        if shutdown_event.wait(delay):
+            break
+        delay = min(60, delay * 2)
+
+
+def prepare_listener():
     global WEB_HOST, WEB_PORT, web_server, web_thread
     if DEPLOYMENT not in ("wispbyte", "direct"):
         raise ValueError("DEPLOYMENT 仅支持 wispbyte 或 direct")
@@ -787,21 +922,13 @@ def initialize():
     if port == WEB_PORT:
         raise ValueError("节点端口与 Uvicorn 端口冲突。请修改 ANYTLS_PORT 或留空自动分配。")
     ensure_password()
-    ensure_host_config()
-    download_prebuilt_caddy()
+    os.environ["LISTEN_PORT"] = str(port)
     if DEPLOYMENT == "wispbyte":
         web_server = SharedWebServer((LISTEN_HOST, port))
         web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
         web_thread.start()
-    generate_caddyfile(port)
-    validate_caddyfile()
-    generate_configs(port)
-    process = start_caddy()
-    threading.Thread(target=monitor_caddy_output, args=(process,), daemon=True).start()
-    logger.info("FastAPI 内部端口 %d，共享 TCP 监听 %d，节点 %s", WEB_PORT, port,
-                host_port(get_server_host(), get_server_port(port)))
-    if PRINT_MIHOMO_CONFIG:
-        print(runtime_yaml, flush=True)
+    logger.info("FastAPI 网页端口 %d，节点 TCP 监听 %d", WEB_PORT, port)
+    return port
 
 
 @asynccontextmanager
@@ -815,8 +942,10 @@ async def lifespan(application):
         shutdown_event.clear()
         supervisor = None
         try:
-            await asyncio.to_thread(initialize)
-            supervisor = threading.Thread(target=supervise_caddy, name="caddy-supervisor", daemon=True)
+            port = prepare_listener()
+            report("starting", "init", "后台服务初始化中")
+            supervisor = threading.Thread(target=background_service, args=(port,),
+                                          name="caddy-supervisor", daemon=True)
             supervisor.start()
             yield
         finally:
@@ -840,8 +969,10 @@ class HostedRoutes(WebRoutes):
         headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                    "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
                    "Content-Type": content_type}
-        if status_code == 401:
+        if status_code == 401 and not self.login_action:
             headers["WWW-Authenticate"] = 'Basic realm="Daybreak", charset="UTF-8"'
+        if getattr(self, "set_session", False):
+            headers["Set-Cookie"] = login_cookie()
         if content_type.startswith("application/yaml"):
             headers["Content-Disposition"] = 'attachment; filename="mihomo.yaml"'
         self.response = Response(content, status_code=status_code, headers=headers)
@@ -973,33 +1104,6 @@ def stop_caddy():
             logger.warning("停止 Caddy 时发生异常：%s", exc)
     caddy_process = None
     logger.info("Caddy 已停止。")
-
-
-def supervise_caddy():
-    global caddy_process
-    restart_delay = 3
-    max_restart_delay = 60
-    while not shutdown_event.is_set():
-        if caddy_process is None:
-            break
-        return_code = caddy_process.poll()
-        if return_code is None:
-            shutdown_event.wait(2)
-            continue
-        if shutdown_event.is_set():
-            break
-        logger.error("Caddy 进程退出，退出码：%s", return_code)
-        logger.info("%s 秒后尝试重新启动 Caddy。", restart_delay)
-        if shutdown_event.wait(restart_delay):
-            break
-        try:
-            process = start_caddy()
-            threading.Thread(target=monitor_caddy_output, args=(process,), name="caddy-log-monitor", daemon=True).start()
-            restart_delay = 3
-        except Exception as exc:
-            logger.error("Caddy 重启失败：%s", exc)
-            restart_delay = min(restart_delay * 2, max_restart_delay)
-
 
 
 def main():
