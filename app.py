@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""Linux Python 3.11+ | python3 app.py 或 python3 main.py
+PORT=平台 TCP 端口，PW=节点和管理页面共用密码（至少 8 个字符），APP_PATH=运行目录。
+首页右下角 ··· → /links，使用 admin 和 PW 登录。仅通过可信 HTTPS 登录。
+GET /api/mihomo.json 支持 Authorization: Bearer <PW>。
+"""
+import base64
 import os
 import sys
 import json
@@ -68,14 +74,16 @@ WEB_ORIGIN_CERT = os.getenv("WEB_ORIGIN_CERT", "").strip()
 WEB_ORIGIN_KEY = os.getenv("WEB_ORIGIN_KEY", "").strip()
 DOMAIN = os.getenv("DOMAIN", DOMAIN).strip()
 SNI = (os.getenv("SNI") or os.getenv("ANYTLS_SNI") or SNI).strip()
-PASSWORD = os.getenv("ANYTLS_PASSWORD", os.getenv("PASSWORD", os.getenv("PW", PASSWORD))).strip()
+# Both the node and the management endpoints use one effective password.
+PASSWORD = next((os.getenv(key, "").strip() for key in ("PW", "ANYTLS_PASSWORD", "PASSWORD")
+                 if os.getenv(key, "").strip()), PASSWORD.strip())
 MIHOMO_SKIP_CERT_VERIFY = os.getenv("MIHOMO_SKIP_CERT_VERIFY", "true").strip().lower() in ("1", "true", "yes", "on")
-PRINT_MIHOMO_CONFIG = os.getenv("PRINT_MIHOMO_CONFIG", "true").strip().lower() in ("1", "true", "yes", "on")
+PRINT_MIHOMO_CONFIG = os.getenv("PRINT_MIHOMO_CONFIG", "false").strip().lower() in ("1", "true", "yes", "on")
 CADDY_IMAGE = os.getenv("CADDY_IMAGE", "ghcr.io/evaneonf/caddy-anytls").strip()
 CADDY_IMAGE_TAG = os.getenv("CADDY_IMAGE_TAG", "latest").strip()
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "anytls"))).expanduser()
-CERT_DIR = Path(os.getenv("CERT_DIR", str(BASE_DIR / "certs"))).expanduser()
+BASE_DIR = Path(os.getenv("APP_PATH") or tempfile.gettempdir()).expanduser().resolve()
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / f"anytls-{os.getuid()}"))).expanduser()
+CERT_DIR = Path(os.getenv("CERT_DIR", str(DATA_DIR / "certs"))).expanduser()
 CADDYFILE = Path(os.getenv("CADDYFILE", str(DATA_DIR / "Caddyfile"))).expanduser()
 CONFIG_FILE = Path(os.getenv("CONFIG_FILE", str(DATA_DIR / "config.json"))).expanduser()
 MIHOMO_FILE = Path(os.getenv("MIHOMO_FILE", str(DATA_DIR / "mihomo.yaml"))).expanduser()
@@ -92,6 +100,8 @@ else:
         output stderr
     }}
 '''
+
+
 def resolve_path(path):
     path = Path(path)
     if not path.is_absolute():
@@ -106,6 +116,9 @@ LOG_FILE = resolve_path(LOG_FILE)
 CADDY_BIN = resolve_path(CADDY_BIN)
 CADDY_DATA_DIR = resolve_path(CADDY_DATA_DIR)
 CADDY_CONFIG_DIR = resolve_path(CADDY_CONFIG_DIR)
+DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+if DATA_DIR.stat().st_uid != os.getuid() or DATA_DIR.stat().st_mode & 0o022:
+    raise RuntimeError("请指定自己拥有且其他用户不可写的 DATA_DIR")
 for directory in (DATA_DIR, CERT_DIR, CADDYFILE.parent, CADDY_BIN.parent, CADDY_DATA_DIR, CADDY_CONFIG_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s [%(levelname)s] %(message)s", handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(LOG_FILE, encoding="utf-8")])
@@ -114,6 +127,8 @@ caddy_process = None
 web_server = None
 web_thread = None
 shutdown_event = threading.Event()
+
+
 def http_request(url, headers=None, timeout=60):
     request_headers = {"User-Agent": "single-file-anytls/2.0"}
     if headers:
@@ -121,6 +136,8 @@ def http_request(url, headers=None, timeout=60):
     request = urllib.request.Request(url, headers=request_headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
+
+
 def download_to_file(url, destination, headers=None, timeout=600):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +156,8 @@ def download_to_file(url, destination, headers=None, timeout=600):
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
+
+
 def run_command(command, env=None, cwd=None, timeout=None, label="命令"):
     command = list(map(str, command))
     logger.info("%s：%s", label, " ".join(command))
@@ -155,6 +174,8 @@ def run_command(command, env=None, cwd=None, timeout=None, label="命令"):
     if result.returncode != 0:
         raise RuntimeError(f"{label}失败，退出码 {result.returncode}。\n{result.stdout[-12000:]}")
     return result.stdout
+
+
 def get_env_port(value, name):
     if not value:
         return None
@@ -165,6 +186,8 @@ def get_env_port(value, name):
     if not 1 <= port <= 65535:
         raise ValueError(f"环境变量 {name} 端口超出范围：{port}")
     return port
+
+
 def get_listen_port():
     for value, name in ((PLATFORM_PORT, "PORT"), (ANYTLS_PORT, "ANYTLS_PORT"), (SERVER_PORT, "SERVER_PORT")):
         port = get_env_port(value, name)
@@ -180,6 +203,8 @@ def get_listen_port():
         return port
     except OSError as exc:
         raise RuntimeError(f"自动获取空闲端口失败：{exc}") from exc
+
+
 def ensure_password():
     global PASSWORD
     if not PASSWORD:
@@ -188,11 +213,15 @@ def ensure_password():
     if len(PASSWORD) < 8:
         raise ValueError("AnyTLS 密码至少需要 8 个字符。")
     return PASSWORD
+
+
 def is_ip_address(host):
     try:
         return bool(ipaddress.ip_address(host))
     except ValueError:
         return False
+
+
 def ensure_host_config():
     global PUBLIC_SERVER_HOST, SNI
     if ANYTLS_MODE not in ("ip", "domain"):
@@ -223,8 +252,12 @@ def ensure_host_config():
     if len(SNI) > 253 or is_ip_address(SNI) or not re.fullmatch(rf"{label}(?:\.{label})*", SNI):
         raise ValueError("AnyTLS 模块的 SNI 必须是具体的 DNS 名称。")
     PUBLIC_SERVER_HOST = host
+
+
 def host_port(host, port):
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def write_private_text(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     output = tempfile.NamedTemporaryFile(
@@ -237,8 +270,12 @@ def write_private_text(path, content):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
 def write_json(path, data):
     write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
 def get_public_ip():
     for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://ifconfig.me/ip"):
         try:
@@ -248,6 +285,8 @@ def get_public_ip():
         except Exception as exc:
             logger.debug("获取公网 IPv4 失败（%s）：%s", url, exc)
     return ""
+
+
 def detect_image_arch():
     machine = platform.machine().lower()
     mapping = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
@@ -256,6 +295,8 @@ def detect_image_arch():
     if machine not in mapping:
         raise RuntimeError(f"不支持当前 CPU 架构：{machine}，仅支持 Linux amd64/arm64。")
     return mapping[machine]
+
+
 def get_registry_token(repository):
     query = urllib.parse.urlencode({"scope": f"repository:{repository}:pull", "service": "ghcr.io"})
     data = json.loads(http_request(f"https://ghcr.io/token?{query}", timeout=30).decode("utf-8"))
@@ -263,6 +304,8 @@ def get_registry_token(repository):
     if not token:
         raise RuntimeError("GHCR 未返回镜像下载令牌。")
     return token
+
+
 def get_image_manifest(repository, tag, token, arch):
     url = f"https://ghcr.io/v2/{repository}/manifests/{urllib.parse.quote(tag, safe='')}"
     accept = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"))
@@ -279,6 +322,8 @@ def get_image_manifest(repository, tag, token, arch):
     if not manifest.get("layers"):
         raise RuntimeError("GHCR 镜像清单中没有 layers。")
     return manifest
+
+
 def extract_caddy_from_layer(layer_path, destination):
     found = False
     with tarfile.open(layer_path, mode="r|*") as archive:
@@ -296,12 +341,16 @@ def extract_caddy_from_layer(layer_path, destination):
             temporary.replace(destination)
             found = True
     return found
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as file:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
     return "sha256:" + digest.hexdigest()
+
+
 def download_prebuilt_caddy():
     if CADDY_BIN.exists() and os.access(CADDY_BIN, os.X_OK):
         try:
@@ -363,6 +412,8 @@ def download_prebuilt_caddy():
     run_command([CADDY_BIN, "version"], timeout=20, label="检查 Caddy 版本")
     logger.info("预编译 Caddy AnyTLS 已就绪：%s", CADDY_BIN)
     return CADDY_BIN
+
+
 def write_caddy_environment(listen_port):
     os.environ["LISTEN_HOST"] = LISTEN_HOST
     os.environ["LISTEN_PORT"] = str(listen_port)
@@ -373,6 +424,8 @@ def write_caddy_environment(listen_port):
     os.environ["ANYTLS_PASSWORD"] = ensure_password()
     os.environ["XDG_DATA_HOME"] = str(CADDY_DATA_DIR)
     os.environ["XDG_CONFIG_HOME"] = str(CADDY_CONFIG_DIR)
+
+
 def generate_caddyfile(listen_port):
     write_caddy_environment(listen_port)
     password_token = json.dumps(ensure_password(), ensure_ascii=False)
@@ -385,6 +438,7 @@ def generate_caddyfile(listen_port):
     if DEPLOYMENT == "wispbyte" and WEB_ORIGIN_SCHEME == "https" and DOMAIN:
         hosts[DOMAIN] = None
     content = f'''{{
+    admin off
     auto_https disable_redirects
     skip_install_trust
     default_sni {primary}
@@ -418,16 +472,33 @@ def generate_caddyfile(listen_port):
     write_private_text(CADDYFILE, content)
     logger.info("Caddyfile 已生成：%s", CADDYFILE)
     return CADDYFILE
+
+
 def get_server_host():
     return PUBLIC_SERVER_HOST or SERVER_HOST or DOMAIN
+
+
 def get_server_port(listen_port):
     if PUBLIC_SERVER_PORT:
         return get_env_port(PUBLIC_SERVER_PORT, "PUBLIC_SERVER_PORT")
     return listen_port
+
+
 def get_connection_info(listen_port):
     return {"server": get_server_host(), "port": get_server_port(listen_port), "password": ensure_password(), "sni": SNI, "domain": DOMAIN, "mode": ANYTLS_MODE}
+runtime_yaml = ""
+
+
+def mihomo_node(listen_port):
+    info = get_connection_info(listen_port)
+    return {"name": "AnyTLS-Server", "type": "anytls", "server": info["server"],
+            "port": info["port"], "password": info["password"], "sni": info["sni"],
+            "skip-cert-verify": MIHOMO_SKIP_CERT_VERIFY}
+
+
 def generate_mihomo_config(listen_port):
-    connection = get_connection_info(listen_port)
+    global runtime_yaml
+    connection = mihomo_node(listen_port)
     def yaml_quote(value):
         return json.dumps(str(value), ensure_ascii=False)
     content = f'''mixed-port: 7890
@@ -451,11 +522,14 @@ proxy-groups:
 rules:
   - MATCH,Proxy
 '''
+    runtime_yaml = content
     write_private_text(MIHOMO_FILE, content)
     logger.info("Mihomo 配置已生成：%s", MIHOMO_FILE)
     if MIHOMO_SKIP_CERT_VERIFY:
         logger.warning("Mihomo skip-cert-verify=true：连接加密，但不会验证服务器证书身份。")
     return MIHOMO_FILE
+
+
 def generate_configs(listen_port):
     connection = get_connection_info(listen_port)
     config = {"mode": connection["mode"], "server": connection["server"], "port": connection["port"], "password": connection["password"], "sni": connection["sni"], "domain": connection["domain"], "web_port": WEB_PORT, "listen_port": listen_port, "mihomo_config": str(MIHOMO_FILE), "caddyfile": str(CADDYFILE), "caddy_binary": str(CADDY_BIN)}
@@ -463,6 +537,8 @@ def generate_configs(listen_port):
     generate_mihomo_config(listen_port)
     logger.info("AnyTLS JSON 配置已生成：%s", CONFIG_FILE)
     return config
+
+
 def check_caddy_binary():
     if not CADDY_BIN.exists():
         raise FileNotFoundError(f"Caddy 二进制文件不存在：{CADDY_BIN}")
@@ -471,39 +547,98 @@ def check_caddy_binary():
     if not os.access(CADDY_BIN, os.X_OK):
         CADDY_BIN.chmod(CADDY_BIN.stat().st_mode | 0o111)
     return CADDY_BIN
+
+
 def validate_caddyfile():
     command = [check_caddy_binary(), "validate", "--config", CADDYFILE, "--adapter", "caddyfile"]
     run_command(command, env=os.environ.copy(), cwd=BASE_DIR, timeout=60, label="验证 Caddyfile")
     logger.info("Caddy 配置验证通过。")
-class WebHandler(BaseHTTPRequestHandler):
-    def log_message(self, format_string, *args):
-        logger.info("Web: " + format_string, *args)
-    def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
-        if isinstance(content, str):
-            content = content.encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(content)
+ROUTES = {
+    "/": ("Daybreak Journal", "html"),
+    "/links": ("服务入口", "html"),
+    "/api/status": ("运行状态", "json"),
+    "/api/routes": ("接口列表", "json"),
+    "/api/mihomo": ("配置下载信息", "json"),
+    "/api/mihomo.json": ("Mihomo 节点参数", "json"),
+    "/mihomo.yaml": ("下载 Mihomo 配置", "yaml"),
+    "/docs": ("接口说明", "html"),
+}
+
+PANEL = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>服务入口 · Daybreak</title>
+<style>
+body{max-width:42rem;margin:8vh auto;padding:0 5%;background:#fff9f0;color:#482720;font:16px/1.7 system-ui}
+a{color:#752b25}li{padding:1rem 0;border-bottom:1px solid #dfc3ad;display:flex;flex-wrap:wrap;justify-content:space-between;gap:.6rem}
+ul{padding:0}button{color:inherit;background:#ffebcf;border:0;border-radius:.4rem;padding:.4rem .9rem;cursor:pointer}
+code{font-size:.9rem}p{font-size:.9rem}
+</style><a href="/">← Daybreak</a><h1>服务入口</h1>
+<p>所有接口使用 GET。复制的链接不含凭据，访问时需使用 HTTP Basic 登录或发送 Authorization: Bearer &lt;PW&gt;。请通过可信 HTTPS 访问。</p>
+<ul>""" + "".join(
+    f'<li><a href="{path}">{name} <code>{path}</code></a><button>复制链接</button></li>'
+    for path, (name, kind) in ROUTES.items() if kind != "html"
+) + """</ul><p>节点 JSON 直接取自运行内存，端口为对外连接端口。JSON 和 YAML 都包含节点密码，请妥善保管。</p>
+<script>
+for(const b of document.querySelectorAll('button')) b.onclick=async()=>{
+ const url=b.previousElementSibling.href;
+ try{await navigator.clipboard.writeText(url); b.textContent='已复制';setTimeout(()=>b.textContent='复制链接',1500)}
+ catch{prompt('复制链接',url)}
+}
+</script></html>"""
+
+
+class WebRoutes:
+    def respond_json(self, data, status=200):
+        self.send_response_content(status, json.dumps(data, ensure_ascii=False, indent=2),
+                                   "application/json; charset=utf-8")
+
+    def authorized(self):
+        scheme, _, value = self.headers.get("Authorization", "").partition(" ")
+        if len(PASSWORD) < 8:
+            return False
+        if scheme.lower() == "basic":
+            expected = base64.b64encode(("admin:" + PASSWORD).encode())
+        elif scheme.lower() == "bearer":
+            expected = PASSWORD.encode()
+        else:
+            return False
+        return secrets.compare_digest(value.encode(), expected)
+
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/":
-            self.handle_index()
-        elif path == "/api/status":
-            self.handle_status()
-        elif path == "/api/routes":
-            self.handle_routes()
-        elif path in ("/py", "/py/"):
-            self.send_response(302)
-            self.send_header("Location", "/")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-        else:
-            self.send_response_content(404, "404 Not Found", "text/plain; charset=utf-8")
+        if path in ("/", "/py", "/py/"):
+            return self.handle_index()
+        if path not in ROUTES:
+            return self.respond_json({"error": "not_found"}, 404)
+        if not self.authorized():
+            return self.respond_json({"error": "unauthorized"}, 401)
+        if path in ("/links", "/docs"):
+            return self.send_response_content(200, PANEL)
+        if path == "/api/routes":
+            return self.respond_json({"service": "anytls-web", "default_page": "/",
+                "routes": [{"name": name, "path": p, "type": kind}
+                           for p, (name, kind) in ROUTES.items()]})
+        proc = caddy_process
+        running = proc is not None and proc.poll() is None
+        if path == "/api/status":
+            return self.respond_json(dict(status="running" if running else ("starting" if web_server else "web_only"),
+                service="anytls-web", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT if web_server else "asgi",
+                listen_port=os.getenv("LISTEN_PORT"), web_port=WEB_PORT if web_server else PLATFORM_PORT,
+                caddy_pid=proc.pid if running else None, timestamp=int(time.time())))
+        if not running and web_server is None:
+            return self.respond_json({"status": "web_only", "detail": "Start python3 app.py with raw TCP for AnyTLS"}, 503)
+        if not running:
+            return self.respond_json({"status": "not_ready"}, 503)
+        if path == "/api/mihomo.json":
+            return self.respond_json(mihomo_node(int(os.environ["LISTEN_PORT"])))
+        if path == "/api/mihomo":
+            return self.respond_json({"status": "ready", "download_path": "/mihomo.yaml",
+                                      "json_path": "/api/mihomo.json", "file": str(MIHOMO_FILE)})
+        if path == "/mihomo.yaml":
+            return self.send_response_content(200, runtime_yaml, "application/yaml; charset=utf-8")
+
     do_HEAD = do_GET
+
     def handle_index(self):
         self.send_response_content(200, """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -539,16 +674,97 @@ footer{margin-top:1.8rem;padding:1rem 0 1.5rem}
 </section>
 <section id="about"><h2>About</h2><p>I write here about the small routines that make room for creative work and the things I notice along the way.</p></section>
 </main>
-<footer><a href="/api/status">Status API</a><a href="/api/routes">Routes API</a></footer></html>""")
-    def handle_status(self):
-        data = {"status": "running", "service": "python-web", "web": "running", "mode": ANYTLS_MODE, "listen_port": os.getenv("LISTEN_PORT", ""), "web_port": WEB_PORT, "caddy_pid": caddy_process.pid if caddy_process else None, "timestamp": int(time.time())}
-        self.send_response_content(200, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8")
-    def handle_routes(self):
-        host = self.headers.get("Host", "localhost")
-        scheme = self.headers.get("X-Forwarded-Proto", "https")
-        routes = [{"name": "HTML 首页", "path": "/", "url": f"{scheme}://{host}/", "type": "html"}, {"name": "服务状态 API", "path": "/api/status", "url": f"{scheme}://{host}/api/status", "type": "json"}, {"name": "Web 路由列表 API", "path": "/api/routes", "url": f"{scheme}://{host}/api/routes", "type": "json"}]
-        data = {"service": "anytls-web", "default_page": "/", "routes": routes}
-        self.send_response_content(200, json.dumps(data, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
+<footer>© Daybreak Journal <a href="/links" style="margin-left:auto;padding:.5rem" aria-label="Service links" title="Service links">···</a></footer></html>""")
+
+
+class WebHandler(WebRoutes, BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status_code == 401:
+            self.send_header("WWW-Authenticate", 'Basic realm="Daybreak", charset="UTF-8"')
+        if content_type.startswith("application/yaml"):
+            self.send_header("Content-Disposition", 'attachment; filename="mihomo.yaml"')
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
+
+
+
+# Hosted ASGI mode serves HTTP only. The standalone entry owns the raw TCP listener.
+def ensure_fastapi():
+    """Only ASGI needs FastAPI. Keep fallback dependencies outside system Python."""
+    import importlib.util
+    if importlib.util.find_spec("fastapi") is not None:
+        return
+    cache = DATA_DIR / ("fastapi-0.168.3-" + sys.implementation.cache_tag + "-" + platform.machine())
+    if not (cache / "fastapi" / "__init__.py").is_file():
+        if os.getenv("AUTO_INSTALL", "1").lower() in ("0", "false", "off", "no"):
+            raise RuntimeError("请先运行 python3 -m pip install -r requirements.txt")
+        logger.info("未找到 FastAPI，正在安装至 %s", cache)
+        with tempfile.TemporaryDirectory(dir=DATA_DIR) as scratch:
+            target = Path(scratch) / "packages"
+            try:
+                subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                                "--only-binary=:all:", "--target", str(target), "fastapi==0.168.3"],
+                               check=True, timeout=240)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError("FastAPI 自动安装失败，请在构建阶段安装 requirements.txt") from exc
+            try:
+                target.rename(cache)
+            except OSError:
+                if not (cache / "fastapi" / "__init__.py").is_file():
+                    raise
+    sys.path.insert(0, str(cache))
+    importlib.invalidate_caches()
+
+
+if __name__ != "__main__":
+    ensure_fastapi()
+    from fastapi import FastAPI, Request, Response
+
+    app = FastAPI()
+    # FastAPI registers /docs first. Give the shared routes priority below.
+
+
+
+    class HostedRoutes(WebRoutes):
+        def __init__(self, request):
+            self.headers = request.headers
+            self.command = request.method
+            self.path = request.url.path
+
+        def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                       "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+                       "Content-Type": content_type}
+            if status_code == 401:
+                headers["WWW-Authenticate"] = 'Basic realm="Daybreak", charset="UTF-8"'
+            self.response = Response(content, status_code=status_code, headers=headers)
+            if self.command == "HEAD":
+                self.response.body = b""
+
+
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def hosted_web(request: Request):
+        handler = HostedRoutes(request)
+        handler.do_GET()
+        return handler.response
+
+
+    app.router.routes.insert(0, app.router.routes.pop())
+
+
 class SharedWebServer(ThreadingHTTPServer):
     def __init__(self, address):
         self.connections = threading.BoundedSemaphore(256)
@@ -601,6 +817,8 @@ class SharedWebServer(ThreadingHTTPServer):
                             target.shutdown(socket.SHUT_WR)
                         except OSError:
                             pass
+
+
 def start_web_server():
     global WEB_PORT, web_server, web_thread
     if web_server is not None:
@@ -615,6 +833,8 @@ def start_web_server():
     web_thread.start()
     logger.info("Python Web 服务已启动：%s:%s", WEB_HOST, WEB_PORT)
     return web_server
+
+
 def stop_web_server():
     global web_server, web_thread
     if web_server is not None:
@@ -628,6 +848,8 @@ def stop_web_server():
         web_thread.join(timeout=5)
     web_thread = None
     logger.info("Python Web 服务已停止。")
+
+
 def start_caddy():
     global caddy_process
     caddy_bin = check_caddy_binary()
@@ -641,6 +863,8 @@ def start_caddy():
         raise RuntimeError(f"Caddy 启动失败：{exc}") from exc
     logger.info("Caddy 已启动，PID：%s", caddy_process.pid)
     return caddy_process
+
+
 def monitor_caddy_output(process):
     if process.stdout is None:
         return
@@ -653,6 +877,8 @@ def monitor_caddy_output(process):
                 break
     except Exception as exc:
         logger.warning("读取 Caddy 日志异常：%s", exc)
+
+
 def stop_caddy():
     global caddy_process
     if caddy_process is None:
@@ -670,6 +896,8 @@ def stop_caddy():
             logger.warning("停止 Caddy 时发生异常：%s", exc)
     caddy_process = None
     logger.info("Caddy 已停止。")
+
+
 def supervise_caddy():
     global caddy_process
     restart_delay = 3
@@ -694,6 +922,8 @@ def supervise_caddy():
         except Exception as exc:
             logger.error("Caddy 重启失败：%s", exc)
             restart_delay = min(restart_delay * 2, max_restart_delay)
+
+
 def stop_all(signum=None, frame=None):
     if shutdown_event.is_set():
         return
@@ -702,9 +932,13 @@ def stop_all(signum=None, frame=None):
     stop_web_server()
     stop_caddy()
     logger.info("服务已全部停止。")
+
+
 def register_signals():
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
+
+
 def main():
     global WEB_HOST, WEB_PORT
     try:
@@ -745,5 +979,7 @@ def main():
         raise
     finally:
         stop_all()
+
+
 if __name__ == "__main__":
     main()
