@@ -1,10 +1,10 @@
-# Daybreak Journal · AnyTLS 单端口部署
+# 朝汐 · Daybreak Journal ｜ AnyTLS 单端口部署
 
 用一个 Python 脚本启动博客、管理页面和 AnyTLS 服务。浏览器打开 **Daybreak Journal**，Mihomo 客户端连接同一个公网 TCP 端口。Python 负责网页、配置生成和进程管理，带 AnyTLS 模块的 Caddy 负责 TLS 和节点连接。
 
 首页公开访问。点击页脚右下角的 **`···`**，使用 `admin` 和节点密码登录，即可查看运行状态、复制接口链接、获取节点 JSON 或下载完整的 Mihomo YAML。
 
-> **部署前先看端口。** 完整模式需要平台允许长期运行 Python 和 Caddy，并提供公网可达的原始 TCP 端口。如果平台只允许通过 Uvicorn 加载 Web 应用，可以运行博客和管理页面，节点配置接口会返回 `503 web_only`。
+> **先选启动方式。** 有一个可用的公网 TCP 端口时，直接运行 `python3 app.py` 或 `python3 main.py`。如果平台固定用 Uvicorn 接收网页请求，指定 `main:app`，并为节点另外提供原始 TCP 映射。只开放 HTTP 的平台无法接收公网 AnyTLS 连接。
 
 [快速开始](#quickstart) · [选择入口](#entry) · [部署示例](#examples) · [环境变量](#settings) · [管理和接口](#api) · [排查问题](#faq)
 
@@ -16,9 +16,9 @@
 | 目标 | 启动命令 | 能用的功能 |
 | --- | --- | --- |
 | Linux 服务器或允许自定义启动命令的平台 | `python3 app.py` | 首页、管理页面、AnyTLS、JSON、YAML |
-| 平台要求脚本名为 `main.py` | `python3 main.py` | 与上一行相同 |
+| FastAPI 管理完整服务 | `python3 main.py` | 同端口分流，Uvicorn 自动使用内部端口 |
 | Docker 部署 | 使用仓库的 `Dockerfile` | 容器启动完整服务，需映射 TCP 端口 |
-| 仅托管 Python Web 应用 | `uvicorn app:app` 或 `uvicorn main:app` | 首页、管理页面、状态和路由列表 |
+| 平台接管 Uvicorn | `uvicorn main:app --workers 1` | 网页用 Uvicorn 端口，节点用独立 TCP 端口 |
 
 ### 在 Linux 上启动完整服务
 
@@ -55,14 +55,14 @@ python3 app.py
 | 文件 | 用途 |
 | --- | --- |
 | `app.py` | 默认完整脚本，可以独立运行 |
-| `main.py` | 同一份完整代码，适配要求此文件名的平台 |
+| `main.py` | 独立 FastAPI 版本，在 lifespan 中生成配置、管理 Caddy 及异常重启 |
 | `requirements.txt` | 声明 FastAPI 和 Uvicorn 的版本，供构建或 ASGI 模式使用 |
 | `Dockerfile` | 从镜像复制 Caddy，安装 Python 依赖，选择启动脚本 |
 | `README.md` | 本文档 |
 
-两个 Python 文件可以只保留一个。若同时保留，请同步修改，避免平台切换入口时运行不同版本。不要在同一端口同时启动两个脚本。
+两个入口可以分别单独部署，互不导入。请只启动一个实例。首页为内嵌的红金海岸日出插画，包含三篇可展开的手记，无需额外静态文件。
 
-**Docker 怎样选择文件？** 容器启动时先检查 `/app/app.py`。文件存在就执行 `python app.py`，只有找不到它时才执行 `python main.py`。如果 `app.py` 启动报错，容器不会改跑另一个文件。当前 Dockerfile 没有读取 `START_FILE`。
+**Docker 选择入口**　默认优先选择 `app.py`，文件不存在时选择 `main.py`。设置 `START_FILE=main.py` 可明确使用 FastAPI 模式。脚本启动失败不会改跑另一个文件。
 
 ### 两种完整部署模式
 
@@ -84,17 +84,19 @@ direct
 
 ### Enzica 和其他 Python 托管平台
 
-先确认平台实际执行的命令。若可自定义启动命令，完整模式填写 `python3 app.py`。若仅能填 ASGI 应用对象，填写 `app:app` 或 `main:app`。前一个名字是模块名，后一个是模块中的 FastAPI 对象。
+平台允许自定义命令时，优先用 `python3 main.py` 启动 FastAPI。程序将 Uvicorn 绑定在本机动态端口，外层分流器接收公网连接。两个直接执行的入口都按 `PORT → ANYTLS_PORT → SERVER_PORT → 自动选空闲端口` 的顺序选端口。未配置时可从启动日志和 `/api/status` 查看结果。自动选取的端口仍需平台对外映射。
+
+平台强制加载 ASGI 时，应用对象填 **`main:app`**，使用单个 worker 并保持 lifespan 开启。以网页端口 8000、节点 TCP 端口 12180 为例，先设置 `PW` 和 `PUBLIC_SERVER_HOST`，再执行以下命令。
 
 ```bash
-# 仅 Web 模式。先在平台中设置 PW 和 PORT
+export PORT=8000 ANYTLS_PORT=12180
 python3 -m pip install -r requirements.txt
-python3 -m uvicorn app:app --host 0.0.0.0 --port "${PORT:-8000}"
+python3 -m uvicorn main:app --host 0.0.0.0 --port "$PORT" --workers 1 --lifespan on
 ```
 
-- 直接运行脚本时，Python 网页部分使用标准库，不依赖 FastAPI 或 Uvicorn。
-- ASGI 模式下，FastAPI 提供 Web 应用，Uvicorn 负责接收 HTTP 请求。导入模块时若缺少 FastAPI，脚本默认尝试用 pip 安装到运行目录。Uvicorn 需要提前安装。
-- `requirements.txt` 指定 `fastapi==0.168.3` 和 `uvicorn>=0.30,<1`。建议在构建阶段安装，避免启动时依赖网络。设置 `AUTO_INSTALL=0` 可关闭 FastAPI 自动安装。
+- 外部 Uvicorn 模式下，网页回源端口按 `ASGI_PORT → PORT → UVICORN_PORT → 8000` 读取，须与实际 Uvicorn 端口一致。节点另按 `ANYTLS_PORT → SERVER_PORT → 自动选空闲端口` 读取，两者不可相同。
+- `app.py` 使用标准库提供网页，没有 ASGI 对象。`main.py` 使用 FastAPI 和 Uvicorn，缺少依赖时会尝试通过 pip 补装。使用外部 Uvicorn 命令时，需要预先安装 Uvicorn。
+- `requirements.txt` 指定 `fastapi==0.168.3` 和 `uvicorn>=0.30,<1`。建议在构建阶段安装，避免启动时依赖网络。设置 `AUTO_INSTALL=0` 可关闭依赖自动安装。
 
 <a id="examples"></a>
 ## 3. 部署示例
@@ -161,7 +163,7 @@ docker run -d --name daybreak \
 docker logs --tail 50 daybreak
 ```
 
-`-p` 左侧是宿主机端口，右侧是容器端口。命名卷用于保存配置和证书。使用平台域名时，还要在平台设置网页回源地址。Dockerfile 构建时从 `ghcr.io/evaneonf/caddy-anytls:latest` 复制 Caddy 到 `/tmp/local/bin/caddy`。
+`-p` 左侧是宿主机端口，右侧是容器端口。命名卷用于保存配置和证书。使用平台域名时，还要在平台设置网页回源地址。Dockerfile 构建时从 `ghcr.io/evaneonf/caddy-anytls:latest` 复制 Caddy 到 `/usr/local/bin/caddy`。
 
 <a id="settings"></a>
 ## 4. 环境变量和密码
@@ -177,7 +179,7 @@ PW → ANYTLS_PASSWORD → PASSWORD（环境变量）→ 脚本中的 PASSWORD
 例如，面板已设置 `PW` 时，只修改 `PASSWORD` 不会改变登录密码。建议只保留一个变量，使用平台密钥管理功能设置足够长的随机值。当前版本不读取 `API_TOKEN`。
 
 - **完整模式**要求至少 8 个字符。全部留空时，每次启动都会生成新的随机密码。默认不在控制台打印密码，首次部署建议主动设置 `PW`。
-- **仅 Web 模式**不会生成随机密码。密码为空或不足 8 个字符时，受保护的页面和 API 会拒绝访问。
+- 两个入口都使用同一密码规则。节点配置中包含真实密码，请勿提交到仓库。
 - **更换密码**后重启服务，重新登录并更新客户端配置。浏览器若缓存旧凭据，可用隐私窗口重新验证。
 
 ### 地址和端口
@@ -192,7 +194,7 @@ PW → ANYTLS_PASSWORD → PASSWORD（环境变量）→ 脚本中的 PASSWORD
 | `PORT` | `PORT` → `ANYTLS_PORT` → `SERVER_PORT` | 都未设置时自动选本地空闲端口，平台未必会对外映射 |
 | `PUBLIC_SERVER_PORT` | 与监听端口相同 | 写入 JSON 和 YAML 的公网 TCP 端口 |
 | `LISTEN_HOST` | `0.0.0.0` | 共享入口绑定地址 |
-| `WEB_HOST` / `WEB_PORT` | `127.0.0.1` / `8080` | `direct` 的内部网页服务。`wispbyte` 会改用共享监听地址和端口 |
+| `WEB_HOST` / `WEB_PORT` | `127.0.0.1` / `8080` | 用于 app.py 的 direct 模式。直接运行 main.py 时内部网页端口自动分配 |
 
 ### 证书、依赖和日志
 
@@ -288,7 +290,7 @@ DATA_DIR/
 | 现象 | 优先检查 |
 | --- | --- |
 | 平台提示 `No web app was found` | 检查构建根目录能否直接看到 `app.py` 或 `main.py`。若 ZIP 多一层目录，将工作目录指向源码所在层。确认平台选择了 Python 脚本、Docker 或 ASGI 中的哪种入口 |
-| 首页能打开，配置接口返回 `503 web_only` | 当前运行的是 ASGI 网页模式。要提供节点配置，请改用直接执行脚本或 Docker，并确认有原始 TCP 映射 |
+| 返回 `503 web_only` | 当前版本已移除此响应。检查是否仍在运行旧版，重新构建镜像并确认 ASGI 指向 `main:app` |
 | 配置接口返回 `503 not_ready` | Caddy 还未运行或正在重启。检查下载、模块校验、Caddyfile 验证和端口占用日志 |
 | 返回 `401 unauthorized` | 核对用户名 `admin`、密码优先级、最少 8 字符和代理是否转发 `Authorization`。旧的 `API_TOKEN` 已不生效 |
 | `/api/mihomo` 没有节点密码 | 这是下载信息接口。读取节点参数请访问 `/api/mihomo.json` |
@@ -297,6 +299,6 @@ DATA_DIR/
 | 证书警告或 SNI 错误 | 检查 `SNI` 是否为具体域名、证书是否覆盖该名称、客户端是否信任签发 CA。不要在证书警告页面输入密码 |
 | 重启后旧节点认证失败 | 未固定密码时，完整模式会重新生成随机密码。固定 `PW` 后重启并重新导入 YAML |
 | FastAPI 自动安装失败 | 检查 pip、网络和目录权限。优先在构建阶段运行 `python3 -m pip install -r requirements.txt` |
-| 修改 `main.py` 后 Docker 行为没变 | 两个文件同时存在时，Docker 优先运行 `app.py`。同步修改或只保留需要的入口，重新构建镜像 |
+| 修改 `main.py` 后 Docker 行为没变 | 重新构建镜像并用 `-e START_FILE=main.py` 启动新容器 |
 
 排查时先确认启动命令，再检查 `/api/status`。分享诊断信息时，请隐去真实密码、授权头、私钥和完整客户端配置。
