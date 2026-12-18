@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Linux Python 3.11+ | python3 app.py 或 python3 main.py
+"""Linux Python 3.11+ | python3 main.py 或 uvicorn main:app --workers 1
 PORT=平台 TCP 端口，PW=节点和管理页面共用密码（至少 8 个字符），APP_PATH=运行目录。
 首页右下角 ··· → /links，使用 admin 和 PW 登录。仅通过可信 HTTPS 登录。
 GET /api/mihomo.json 支持 Authorization: Bearer <PW>。
@@ -27,7 +27,7 @@ import threading
 import urllib.request
 import urllib.parse
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 from urllib.parse import urlparse
 # ============================================================
 # v2.0版本支持http页面与 ANYTLS 协议
@@ -554,7 +554,7 @@ def validate_caddyfile():
     run_command(command, env=os.environ.copy(), cwd=BASE_DIR, timeout=60, label="验证 Caddyfile")
     logger.info("Caddy 配置验证通过。")
 ROUTES = {
-    "/": ("Daybreak Journal", "html"),
+    "/": ("朝汐 · Daybreak Journal", "html"),
     "/links": ("服务入口", "html"),
     "/api/status": ("运行状态", "json"),
     "/api/routes": ("接口列表", "json"),
@@ -621,12 +621,10 @@ class WebRoutes:
         proc = caddy_process
         running = proc is not None and proc.poll() is None
         if path == "/api/status":
-            return self.respond_json(dict(status="running" if running else ("starting" if web_server else "web_only"),
-                service="anytls-web", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT if web_server else "asgi",
-                listen_port=os.getenv("LISTEN_PORT"), web_port=WEB_PORT if web_server else PLATFORM_PORT,
+            return self.respond_json(dict(status="running" if running else "starting",
+                service="fastapi-anytls", entry="script" if STANDALONE else "asgi", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT,
+                listen_port=os.getenv("LISTEN_PORT"), web_port=WEB_PORT,
                 caddy_pid=proc.pid if running else None, timestamp=int(time.time())))
-        if not running and web_server is None:
-            return self.respond_json({"status": "web_only", "detail": "Start python3 app.py with raw TCP for AnyTLS"}, 503)
         if not running:
             return self.respond_json({"status": "not_ready"}, 503)
         if path == "/api/mihomo.json":
@@ -640,83 +638,104 @@ class WebRoutes:
     do_HEAD = do_GET
 
     def handle_index(self):
-        self.send_response_content(200, """<!doctype html><html lang="en"><meta charset="utf-8">
+        self.send_response_content(200, """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Daybreak Journal</title>
+<meta name="theme-color" content="#9a201a"><title>朝汐 · Daybreak Journal</title>
 <style>
-*{box-sizing:border-box}
-body{max-width:60rem;margin:auto;padding:0 clamp(1rem,4vw,3rem);background:#fff9f0;color:#482720;font:16px/1.7 system-ui,sans-serif}
-header,nav,footer{display:flex;flex-wrap:wrap;align-items:center;gap:1.25rem}
-header{justify-content:space-between;padding:1.25rem 0}
-header strong,h1,h2,h3{font-family:Georgia,serif;font-weight:500}
-header strong{font-size:1.4rem;color:#8c3126}
-nav,footer{font-size:.85rem}
-a{color:inherit;text-underline-offset:.25em}
-a:hover{color:#a7402d}
-.hero{padding:clamp(2.25rem,7vw,5rem) clamp(1.25rem,6vw,4rem);border-radius:.4rem;background:radial-gradient(circle at 87% 38%,#f4b34f 0 2.7rem,transparent 2.75rem),linear-gradient(115deg,#ffebcf,#f8c8b0)}
-h1{max-width:9ch;margin:0;color:#752b25;font-size:clamp(3rem,8vw,5.7rem);line-height:.98;letter-spacing:-.045em}
-h2{margin:0 0 .75rem;font-size:1.8rem}
-h3{margin:0;font-size:1.35rem}
-p{max-width:56ch;margin:.5rem 0 0}
-.hero p{max-width:25ch}
-section{padding:1.8rem 0 0}
-article,footer{border-top:1px solid #dfc3ad}
-article{padding:.9rem 0}
-footer{margin-top:1.8rem;padding:1rem 0 1.5rem}
-@media(max-width:32rem){.hero{background:linear-gradient(115deg,#ffebcf,#f8c8b0)}}
-</style>
-<header><strong>Daybreak</strong><nav aria-label="Main"><a href="#journal">Journal</a><a href="#about">About</a></nav></header>
-<main>
-<div class="hero"><h1>A quieter start.</h1><p>A personal journal on mornings, making things, and beginning again.</p></div>
-<section id="journal"><h2>Journal</h2>
-<article><h3>Before the city wakes</h3><p>I take the same walk most mornings. The bakery lights come on first, then the buses start to run. For a few minutes, there is nothing to do but notice.</p></article>
-<article><h3>One good page</h3><p>When a project feels too big, I write one page by hand. A few clear sentences are usually enough to see where I want to go next.</p></article>
+*{box-sizing:border-box}body{margin:0;background:#fcf5e6;color:#401d18;font:16px/1.85 system-ui,sans-serif}
+a{color:inherit;text-decoration:none}a:hover{text-decoration:underline;text-underline-offset:6px}
+:focus-visible{outline:2px solid currentColor;outline-offset:5px}
+.cover{position:relative;isolation:isolate;overflow:hidden;min-height:620px;height:89svh;max-height:1100px;color:#fff4d6;background:#ac2418}
+.art{position:absolute;inset:0;width:100%;height:100%;z-index:-1}
+.wrap{width:min(86%,1340px);margin:auto}
+header,footer,nav,.brand,.tail,summary,.sectionhead{display:flex;align-items:center;justify-content:space-between}
+header{height:100px;border-bottom:1px solid #fff0cf55}
+.brand{gap:12px;font:22px Georgia,serif;letter-spacing:.02em}
+nav{gap:clamp(18px,3vw,48px);font-size:14px;letter-spacing:.14em}
+.intro{position:absolute;top:29%;text-shadow:0 2px 28px #85200044}
+small,time,.tail{font:12px/1.6 system-ui,sans-serif;letter-spacing:.18em}
+h1,h2,h3,.note{font-family:"Songti SC","Noto Serif CJK SC",STSong,serif;font-weight:500}
+h1{font-size:clamp(110px,12vw,204px);line-height:1.15;margin:.1em 0 .14em;letter-spacing:.08em}
+.intro p{letter-spacing:.24em;margin:0;font-size:clamp(16px,1.4vw,22px)}
+.tail{position:absolute;bottom:6%;width:min(86%,1340px)}
+.tail a{display:flex;gap:16px;align-items:center;padding:12px 0}.tail span{font-size:21px}
+section{padding:clamp(64px,8vw,120px) 0}.sectionhead{border-bottom:1px solid #b69c82;padding-bottom:26px}
+h2{font-size:clamp(32px,4vw,56px);margin:0;line-height:1.3;letter-spacing:.1em}
+section small,time{color:#973a28}
+details{border-bottom:1px solid #dac6ac}
+summary{cursor:pointer;list-style:none;gap:24px;padding:28px 0}
+summary::-webkit-details-marker{display:none}summary:after{content:"＋";font:24px system-ui;color:#a12a15}
+details[open] summary:after{content:"－"}summary:hover{color:#aa3017}
+h3{margin:0 auto 0 0;font-size:clamp(21px,2.3vw,34px)}
+details p{max-width:38em;margin:0 0 36px;color:#614237;line-height:2}
+#about{background:#761c18;color:#ffe9bb}#about small{color:#ffcd82}
+.note{max-width:26em;font-size:clamp(22px,2.5vw,34px);line-height:1.8;margin:.8em 0 0}
+footer{padding:26px 0;font:16px Georgia,serif}footer a{font:24px system-ui;letter-spacing:.12em;padding:10px}
+@media(max-width:700px){
+header{height:78px}.brand{font-size:18px;gap:7px}.brand svg{width:30px}nav{font-size:13px;gap:14px}
+.intro{top:19%}h1{font-size:clamp(84px,22vw,128px)}.intro p{font-size:15px}
+.art{width:170%;left:-61%;height:84%;top:16%}.cover{height:92svh;background:linear-gradient(#701222,#a6211b 16%)}
+.tail,small,time{font-size:10px}.tail{bottom:4%}summary{gap:12px}.sectionhead small{letter-spacing:.08em}}
+</style></head>
+<body><main><div class="cover" id="top">
+<svg class="art" viewBox="0 0 1440 900" preserveAspectRatio="none" aria-hidden="true">
+<defs>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#a6211b"/><stop offset=".48" stop-color="#ef481b"/><stop offset=".73" stop-color="#ffad30"/></linearGradient>
+<radialGradient id="halo"><stop stop-color="#ffea74"/><stop offset=".36" stop-color="#ffb12b"/><stop offset="1" stop-color="#ff7917" stop-opacity="0"/></radialGradient>
+<linearGradient id="shade"><stop stop-color="#660c20" stop-opacity=".78"/><stop offset=".57" stop-color="#ab0c0c" stop-opacity="0"/></linearGradient>
+<linearGradient id="water" x2="0" y2="1"><stop stop-color="#fd7b23"/><stop offset=".46" stop-color="#ce351c"/><stop offset="1" stop-color="#5b0c19"/></linearGradient>
+<linearGradient id="disc" x2="0" y2="1"><stop stop-color="#fffbd4"/><stop offset="1" stop-color="#ffd545"/></linearGradient>
+<filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="3" stitchTiles="stitch"/></filter>
+</defs>
+<path fill="url(#sky)" d="M0 0H1440V900H0Z"/>
+<ellipse cx="1060" cy="493" rx="640" ry="590" fill="url(#halo)"/>
+<path fill="url(#shade)" d="M0 0H1440V640H0Z"/>
+<svg x="1060" y="510" width="1" height="1" overflow="visible"><circle id="sun" r="154" fill="url(#disc)"/></svg>
+<path fill="#df4c16" opacity=".75" d="M0 454Q200 442 381 512T682 552Q750 529 821 573T996 595L1150 610Q1230 561 1283 580L1440 508V644H0Z"/>
+<path fill="#b62916" d="M0 454L107 467 202 512 297 506 462 562 529 551 735 597 810 593 983 629H0ZM1082 627L1180 596 1254 592 1311 554 1440 510V637Z"/>
+<path fill="url(#water)" d="M0 622H1440V900H0Z"/>
+<g fill="none" stroke-linecap="round" stroke="#ffda55"><path stroke-width="2" opacity=".68" d="M994 771h65M1022 772h63M1060 833h39M1044 792h66M1033 708h50M1060 636h49M1060 722h37M1010 741h50M1060 659h34M1120 737h9M1018 774h21M1060 674h50M1008 822h61M1060 736h45M1092 841h32M1044 730h8M1060 752h14M1060 663h23M1034 653h25M1004 831h59M1060 731h39M1088 661h26M1014 846h62M1006 702h26M987 824h48M1060 708h4M1077 764h46M1060 854h14M1060 692h24M1060 724h34M1106 813h65M1060 779h25M1131 750h55M1060 659h48M1060 762h25M1060 768h57M937 837h4M1080 737h10M1039 714h17M1060 780h21M1060 742h61M1088 712h62M1060 733h23M1007 814h8M966 800h65M1039 631h59M957 842h41M1043 852h17M1060 834h65M1060 661h55M959 860h27M1078 645h58M1029 678h63M1168 845h58M1098 739h38M1060 777h4M1060 678h52M1097 848h12M1060 822h15M1004 835h36M1060 717h28M1108 785h63M1060 802h67M1060 754h60M1060 788h39M1060 748h65M1089 646h50M1123 830h25M1060 779h12M1111 777h6M1060 776h45M1084 643h51M1083 697h34M1060 668h10M1076 681h57M1108 674h60M1076 859h54M1060 676h28M1113 758h10M1146 793h10M1083 634h54M1112 708h25M1033 822h48M1016 667h48M1060 647h48M1034 640h64M1060 781h26M1060 715h47M1203 869h62M1042 724h59M1043 789h27M1096 788h58M1060 857h10M1027 779h43M1036 869h26M1090 650h50M1010 839h9M1120 726h58M1060 644h66M1023 666h63M1060 865h26M974 838h57M1097 664h16M1033 726h17M1111 733h41M1084 761h48M1151 838h64M980 780h41M1074 628h53M1036 802h64M1084 650h31M1060 698h28M1139 784h7M1060 644h6M1060 792h26M1003 811h45M1060 785h6M1030 677h29M1024 688h57M1169 848h7M1045 657h7M961 839h26M1084 656h12M1078 628h27M1060 784h25M1084 638h62M1060 741h8M1130 727h66M1165 868h13M1060 660h26M1060 648h23M1015 696h43M1031 661h19M1111 698h46M975 832h37M1126 787h22M967 807h11M966 780h31M1021 762h22M1098 703h23M1001 844h18M1060 747h63M1081 669h7M1091 728h61M1094 793h47M1132 754h23M1060 636h25M1107 745h31M1117 751h52M1092 663h44"/></g>
+<path fill="#861821" d="M0 494Q80 485 173 538T327 571L422 605 520 614 643 648 782 675H0ZM1220 637L1309 612 1388 569 1440 561V637Z"/>
+<path fill="#55101d" d="M0 582L174 623 255 622 342 659 449 678 534 718 658 740H0ZM1440 644L1341 682 1295 687 1241 712 1169 728H1440Z"/>
+<path fill="#370e18" d="M0 681L132 707 208 748 282 754 356 781 510 812 588 846 775 900H0ZM1440 756L1339 790 1207 846 1107 874 936 900H1440Z"/>
+<g fill="none" stroke="#7d2614" stroke-width="3" stroke-linecap="round">
+<path d="M778 368q15 -1 23 9q4 -14 20 -20M844 323q10 1 15 7q5 -11 15 -12M736 338q9 0 15 6q2 -8 10 -11"/></g>
+<path filter="url(#grain)" d="M0 0H1440V900H0Z" opacity=".09"/>
+</svg>
+<div class="wrap"><header><a class="brand" href="#top"><svg width="39" height="30" viewBox="0 0 40 30" aria-hidden="true"><path fill="currentColor" d="M4 17a16 16 0 1 1 32 0Z"/><path stroke="currentColor" stroke-width="2" d="M0 21H40M6 26H34"/></svg>Daybreak</a><nav><a href="#journal">手记</a><a href="#about">关于</a></nav></header>
+<div class="intro"><small>DAYBREAK JOURNAL</small><h1>朝汐</h1><p>记下海边醒来的每一个清晨。</p></div>
+<div class="tail"><a href="#journal"><span>↓</span> 阅读手记</a> <div>VOL. 01 &nbsp; / &nbsp; 初光</div></div></div></div>
+<section class="wrap" id="journal"><div class="sectionhead"><h2>海岸手记</h2><small>FIELD NOTES &nbsp; / &nbsp; 03</small></div>
+<details><summary><time>05:12</time><h3>灯塔熄灭之前</h3></summary><p>从家门口到防波堤，一共要下八十三级台阶。走到最后一级，灯塔的白光刚好扫过鞋面。再抬头，天边已经有了一道细细的橘色。等了两分钟，那束光没有再回来。</p></details>
+<details><summary><time>05:38</time><h3>一条金色的小路</h3></summary><p>太阳从两座岛之间露出一角。一个孩子沿着沙滩来回跑，忽然停下来告诉我，无论跑多远，海上那条金色的小路总是通到他脚下。</p></details>
+<details><summary><time>06:04</time><h3>早班渡轮</h3></summary><p>第一班船靠岸，船上下来三个带着空筐的人。码头的早餐摊掀开蒸笼，白雾里传来一声熟悉的招呼。今天的第一件事，是坐下来吃一顿热早饭。</p></details>
 </section>
-<section id="about"><h2>About</h2><p>I write here about the small routines that make room for creative work and the things I notice along the way.</p></section>
-</main>
-<footer>© Daybreak Journal <a href="/links" style="margin-left:auto;padding:.5rem" aria-label="Service links" title="Service links">···</a></footer></html>""")
+<section id="about"><div class="wrap"><small>ABOUT &nbsp; / &nbsp; 关于朝汐</small><p class="note">我住在离海八十三级台阶的地方。每天清晨，沿着同一段海岸走一走，把昨天没有看见的东西写下来。</p></div></section>
+</main><footer class="wrap">© Daybreak Journal<a href="/links" aria-label="管理入口">···</a></footer>
+<script>
+const sun=document.querySelector('#sun');
+function fitSun(){const m=sun.ownerSVGElement.getScreenCTM();if(m)sun.setAttribute('transform','scale(1 '+m.a/m.d+')')}
+fitSun();window.addEventListener('resize',fitSun);
+</script></body></html>
+""")
 
 
-class WebHandler(WebRoutes, BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
-        if isinstance(content, str):
-            content = content.encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if status_code == 401:
-            self.send_header("WWW-Authenticate", 'Basic realm="Daybreak", charset="UTF-8"')
-        if content_type.startswith("application/yaml"):
-            self.send_header("Content-Disposition", 'attachment; filename="mihomo.yaml"')
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(content)
-
-
-
-# Hosted ASGI mode serves HTTP only. The standalone entry owns the raw TCP listener.
 def ensure_fastapi():
     """Only ASGI needs FastAPI. Keep fallback dependencies outside system Python."""
     import importlib.util
-    if importlib.util.find_spec("fastapi") is not None:
+    if importlib.util.find_spec("fastapi") and importlib.util.find_spec("uvicorn"):
         return
-    cache = DATA_DIR / ("fastapi-0.168.3-" + sys.implementation.cache_tag + "-" + platform.machine())
+    cache = DATA_DIR / ("asgi-0.168.3-" + sys.implementation.cache_tag + "-" + platform.machine())
     if not (cache / "fastapi" / "__init__.py").is_file():
         if os.getenv("AUTO_INSTALL", "1").lower() in ("0", "false", "off", "no"):
             raise RuntimeError("请先运行 python3 -m pip install -r requirements.txt")
-        logger.info("未找到 FastAPI，正在安装至 %s", cache)
+        logger.info("缺少 FastAPI 或 Uvicorn，正在安装至 %s", cache)
         with tempfile.TemporaryDirectory(dir=DATA_DIR) as scratch:
             target = Path(scratch) / "packages"
             try:
                 subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                                "--only-binary=:all:", "--target", str(target), "fastapi==0.168.3"],
+                                "--only-binary=:all:", "--target", str(target), "fastapi==0.168.3", "uvicorn>=0.30,<1"],
                                check=True, timeout=240)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise RuntimeError("FastAPI 自动安装失败，请在构建阶段安装 requirements.txt") from exc
@@ -729,46 +748,120 @@ def ensure_fastapi():
     importlib.invalidate_caches()
 
 
-if __name__ != "__main__":
-    ensure_fastapi()
-    from fastapi import FastAPI, Request, Response
+import asyncio
+import fcntl
+from contextlib import asynccontextmanager
+from socketserver import ThreadingTCPServer
 
-    app = FastAPI()
-    # FastAPI registers /docs first. Give the shared routes priority below.
+ensure_fastapi()
+from fastapi import FastAPI, Request, Response
 
-
-
-    class HostedRoutes(WebRoutes):
-        def __init__(self, request):
-            self.headers = request.headers
-            self.command = request.method
-            self.path = request.url.path
-
-        def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
-            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-                       "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
-                       "Content-Type": content_type}
-            if status_code == 401:
-                headers["WWW-Authenticate"] = 'Basic realm="Daybreak", charset="UTF-8"'
-            self.response = Response(content, status_code=status_code, headers=headers)
-            if self.command == "HEAD":
-                self.response.body = b""
+STANDALONE = __name__ == "__main__"
 
 
-    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-    async def hosted_web(request: Request):
-        handler = HostedRoutes(request)
-        handler.do_GET()
-        return handler.response
+def select_node_port():
+    if STANDALONE:
+        return get_listen_port()
+    for value, name in ((ANYTLS_PORT, "ANYTLS_PORT"), (SERVER_PORT, "SERVER_PORT")):
+        if value:
+            return get_env_port(value, name)
+    # During ASGI startup the web server may not have bound its socket yet.
+    while True:
+        with socket.socket() as sock:
+            sock.bind((LISTEN_HOST, 0))
+            port = sock.getsockname()[1]
+        if port != WEB_PORT:
+            logger.warning("自动分配节点 TCP 端口 %s，请检查公网映射。", port)
+            return port
 
 
-    app.router.routes.insert(0, app.router.routes.pop())
+def initialize():
+    global WEB_HOST, WEB_PORT, web_server, web_thread
+    if DEPLOYMENT not in ("wispbyte", "direct"):
+        raise ValueError("DEPLOYMENT 仅支持 wispbyte 或 direct")
+    WEB_HOST = "127.0.0.1"
+    if not STANDALONE:
+        WEB_PORT = get_env_port(os.getenv("ASGI_PORT") or PLATFORM_PORT or
+                                os.getenv("UVICORN_PORT") or "8000", "ASGI_PORT")
+    port = select_node_port()
+    if port == WEB_PORT:
+        raise ValueError("节点端口与 Uvicorn 端口冲突。请修改 ANYTLS_PORT 或留空自动分配。")
+    ensure_password()
+    ensure_host_config()
+    download_prebuilt_caddy()
+    if DEPLOYMENT == "wispbyte":
+        web_server = SharedWebServer((LISTEN_HOST, port))
+        web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
+        web_thread.start()
+    generate_caddyfile(port)
+    validate_caddyfile()
+    generate_configs(port)
+    process = start_caddy()
+    threading.Thread(target=monitor_caddy_output, args=(process,), daemon=True).start()
+    logger.info("FastAPI 内部端口 %d，共享 TCP 监听 %d，节点 %s", WEB_PORT, port,
+                host_port(get_server_host(), get_server_port(port)))
+    if PRINT_MIHOMO_CONFIG:
+        print(runtime_yaml, flush=True)
 
 
-class SharedWebServer(ThreadingHTTPServer):
+@asynccontextmanager
+async def lifespan(application):
+    # Only one process may manage this data directory and the Caddy child.
+    with (DATA_DIR / "service.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("服务已在运行，请使用单 worker 或独立 DATA_DIR") from exc
+        shutdown_event.clear()
+        supervisor = None
+        try:
+            await asyncio.to_thread(initialize)
+            supervisor = threading.Thread(target=supervise_caddy, name="caddy-supervisor", daemon=True)
+            supervisor.start()
+            yield
+        finally:
+            shutdown_event.set()
+            if supervisor:
+                await asyncio.to_thread(supervisor.join)
+            await asyncio.to_thread(stop_web_server)
+            await asyncio.to_thread(stop_caddy)
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class HostedRoutes(WebRoutes):
+    def __init__(self, request):
+        self.headers = request.headers
+        self.command = request.method
+        self.path = request.url.path
+
+    def send_response_content(self, status_code, content, content_type="text/html; charset=utf-8"):
+        headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                   "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+                   "Content-Type": content_type}
+        if status_code == 401:
+            headers["WWW-Authenticate"] = 'Basic realm="Daybreak", charset="UTF-8"'
+        if content_type.startswith("application/yaml"):
+            headers["Content-Disposition"] = 'attachment; filename="mihomo.yaml"'
+        self.response = Response(content, status_code=status_code, headers=headers)
+        if self.command == "HEAD":
+            self.response.body = b""
+
+
+@app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+async def hosted_web(request: Request):
+    handler = HostedRoutes(request)
+    handler.do_GET()
+    return handler.response
+
+
+class SharedWebServer(ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
     def __init__(self, address):
         self.connections = threading.BoundedSemaphore(256)
-        super().__init__(address, WebHandler)
+        super().__init__(address, None)
         try:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -790,16 +883,16 @@ class SharedWebServer(ThreadingHTTPServer):
             request.settimeout(10)
             first_byte = request.recv(1, socket.MSG_PEEK)
             if first_byte == b"\x16":
-                self.relay_tls(request)
+                self.relay(request, self.tls_port)
             elif first_byte:
-                super().process_request_thread(request, client_address)
+                self.relay(request, WEB_PORT)
         except OSError as exc:
             logger.debug("共享端口连接结束：%s", exc)
         finally:
             request.close()
             self.connections.release()
-    def relay_tls(self, client):
-        with socket.create_connection(("127.0.0.1", self.tls_port), timeout=5) as upstream, \
+    def relay(self, client, target_port):
+        with socket.create_connection(("127.0.0.1", target_port), timeout=5) as upstream, \
                 selectors.DefaultSelector() as selector:
             client.settimeout(30)
             upstream.settimeout(30)
@@ -817,22 +910,6 @@ class SharedWebServer(ThreadingHTTPServer):
                             target.shutdown(socket.SHUT_WR)
                         except OSError:
                             pass
-
-
-def start_web_server():
-    global WEB_PORT, web_server, web_thread
-    if web_server is not None:
-        return web_server
-    address = (WEB_HOST, WEB_PORT)
-    if DEPLOYMENT == "wispbyte":
-        web_server = SharedWebServer(address)
-    else:
-        web_server = ThreadingHTTPServer(address, WebHandler)
-    WEB_PORT = web_server.server_port
-    web_thread = threading.Thread(target=web_server.serve_forever, name="python-web-server", daemon=True)
-    web_thread.start()
-    logger.info("Python Web 服务已启动：%s:%s", WEB_HOST, WEB_PORT)
-    return web_server
 
 
 def stop_web_server():
@@ -907,7 +984,7 @@ def supervise_caddy():
             break
         return_code = caddy_process.poll()
         if return_code is None:
-            time.sleep(2)
+            shutdown_event.wait(2)
             continue
         if shutdown_event.is_set():
             break
@@ -924,61 +1001,19 @@ def supervise_caddy():
             restart_delay = min(restart_delay * 2, max_restart_delay)
 
 
-def stop_all(signum=None, frame=None):
-    if shutdown_event.is_set():
-        return
-    logger.info("收到退出信号，正在关闭服务...")
-    shutdown_event.set()
-    stop_web_server()
-    stop_caddy()
-    logger.info("服务已全部停止。")
-
-
-def register_signals():
-    signal.signal(signal.SIGTERM, stop_all)
-    signal.signal(signal.SIGINT, stop_all)
-
 
 def main():
-    global WEB_HOST, WEB_PORT
-    try:
-        register_signals()
-        if DEPLOYMENT not in ("wispbyte", "direct"):
-            raise ValueError("DEPLOYMENT 仅支持 wispbyte 或 direct。")
-        listen_port = get_listen_port()
-        ensure_password()
-        ensure_host_config()
-        if DEPLOYMENT == "wispbyte":
-            WEB_HOST, WEB_PORT = LISTEN_HOST, listen_port
-        elif listen_port == WEB_PORT:
-            raise ValueError("WEB_PORT 是 Python 的内部端口，请与共享公网监听端口使用不同的值。")
-        download_prebuilt_caddy()
-        start_web_server()
-        generate_caddyfile(listen_port)
-        validate_caddyfile()
-        generate_configs(listen_port)
-        if not shutdown_event.is_set():
-            process = start_caddy()
-            threading.Thread(
-                target=monitor_caddy_output, args=(process,), name="caddy-log-monitor", daemon=True
-            ).start()
-            public_port = get_server_port(listen_port)
-            endpoint = host_port(get_server_host(), public_port)
-            logger.info("AnyTLS 和 HTTPS 网页共用入口：%s", endpoint)
-            primary = get_server_host() if ANYTLS_MODE == "ip" else DOMAIN
-            logger.info("直连首页：https://%s/", host_port(primary, public_port))
-            if DEPLOYMENT == "wispbyte" and DOMAIN and not is_ip_address(DOMAIN):
-                logger.info("平台域名首页：https://%s/", DOMAIN)
-            if PRINT_MIHOMO_CONFIG:
-                logger.info("========== mihomo.yaml 配置开始 ==========")
-                print(MIHOMO_FILE.read_text(encoding="utf-8"), end="", flush=True)
-                logger.info("========== mihomo.yaml 配置结束 ==========")
-            supervise_caddy()
-    except Exception as exc:
-        logger.exception("程序启动或运行失败：%s", exc)
-        raise
-    finally:
-        stop_all()
+    global WEB_PORT
+    import uvicorn
+    # Reserve the internal port before selecting the public TCP port.
+    with socket.socket() as backend:
+        backend.bind(("127.0.0.1", 0))
+        WEB_PORT = backend.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="on", access_log=False,
+                                               proxy_headers=False, workers=1))
+        server.run(sockets=[backend])
+        if not server.started:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
