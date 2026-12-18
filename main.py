@@ -683,7 +683,7 @@ class WebRoutes:
             snapshot = dict(status="retrying", stage="process", detail="Caddy 已退出，等待重启")
         if path == "/api/status":
             return self.respond_json(dict(snapshot,
-                service="fastapi-anytls", entry="script" if STANDALONE else "asgi", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT,
+                service="fastapi-anytls", startup_trigger=startup_trigger, entry="script" if STANDALONE else "asgi", web="running", mode=ANYTLS_MODE, deployment=DEPLOYMENT,
                 listen_port=os.getenv("LISTEN_PORT"), web_port=WEB_PORT,
                 caddy_pid=proc.pid if running else None, timestamp=int(time.time())))
         if not running:
@@ -834,7 +834,7 @@ def select_node_port():
             return port
 
 
-state = dict(status="inactive", stage="lifespan", detail="请使用 main:app 并开启 ASGI lifespan")
+state = dict(status="inactive", stage="lifespan", detail="等待生命周期或首次请求")
 
 
 def report(status, stage, detail, **fields):
@@ -931,29 +931,85 @@ def prepare_listener():
     return port
 
 
+import atexit
+
+_start_lock = threading.Lock()
+_supervisor = None
+startup_trigger = None
+
+
+def run_service():
+    """Keep the process lock for the lifetime of the listener and its child."""
+    delay = 3
+    while not shutdown_event.is_set():
+        stage = "lock"
+        try:
+            with (DATA_DIR / "service.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    stage = "listener"
+                    port = prepare_listener()
+                    stage = "worker"
+                    background_service(port)
+                    if shutdown_event.is_set():
+                        return
+                    raise RuntimeError("后台线程提前退出")
+                finally:
+                    stop_web_server()
+                    stop_caddy()
+        except Exception as exc:
+            if shutdown_event.is_set():
+                return
+            hint = {"lock": "检查 DATA_DIR 权限，使用单个 worker",
+                    "listener": "检查监听地址、端口冲突及 PW 长度",
+                    "worker": "检查后台日志"}[stage]
+            logger.exception("后台服务启动失败 (%s)", stage)
+            report("retrying", stage, f"{type(exc).__name__}，{hint}", retry_in_seconds=delay)
+            if shutdown_event.wait(delay):
+                return
+            delay = min(60, 2 * delay)
+
+
+def ensure_service(trigger):
+    global _supervisor, startup_trigger
+    with _start_lock:
+        if _supervisor is not None and _supervisor.is_alive():
+            return
+        if trigger == "first_request" and shutdown_event.is_set():
+            return
+        shutdown_event.clear()
+        startup_trigger = trigger
+        report("starting", "init", "后台服务初始化中")
+        _supervisor = threading.Thread(target=run_service, name="caddy-supervisor", daemon=True)
+        try:
+            _supervisor.start()
+        except RuntimeError:
+            _supervisor = None
+            report("failed", "thread", "无法创建后台线程，请检查运行平台限制")
+            logger.exception("平台无法启动后台线程")
+
+
+def shutdown_service():
+    with _start_lock:
+        shutdown_event.set()
+        worker = _supervisor
+    if worker is not None and worker.is_alive():
+        worker.join(timeout=3)
+        if worker.is_alive():
+            # Network downloads may outlast the HTTP server's shutdown budget.
+            stop_caddy()
+
+
+atexit.register(shutdown_service)
+
+
 @asynccontextmanager
 async def lifespan(application):
-    # Only one process may manage this data directory and the Caddy child.
-    with (DATA_DIR / "service.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("服务已在运行，请使用单 worker 或独立 DATA_DIR") from exc
-        shutdown_event.clear()
-        supervisor = None
-        try:
-            port = prepare_listener()
-            report("starting", "init", "后台服务初始化中")
-            supervisor = threading.Thread(target=background_service, args=(port,),
-                                          name="caddy-supervisor", daemon=True)
-            supervisor.start()
-            yield
-        finally:
-            shutdown_event.set()
-            if supervisor:
-                await asyncio.to_thread(supervisor.join)
-            await asyncio.to_thread(stop_web_server)
-            await asyncio.to_thread(stop_caddy)
+    ensure_service("lifespan")
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(shutdown_service)
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -982,6 +1038,7 @@ class HostedRoutes(WebRoutes):
 
 @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 async def hosted_web(request: Request):
+    ensure_service("first_request")
     handler = HostedRoutes(request)
     handler.do_GET()
     return handler.response
@@ -1047,7 +1104,8 @@ def stop_web_server():
     global web_server, web_thread
     if web_server is not None:
         try:
-            web_server.shutdown()
+            if web_thread and web_thread.is_alive():
+                web_server.shutdown()
             web_server.server_close()
         except Exception as exc:
             logger.warning("停止 Python Web 服务异常：%s", exc)
