@@ -1,50 +1,109 @@
 # Daybreak Journal · AnyTLS 单端口部署
 
-[anytls_wispbyte.py](./anytls_wispbyte.py) 是一个使用 Python 和带 AnyTLS 模块的 Caddy 的单文件启动脚本。网页、状态 API 和 AnyTLS 共用一个公网 TCP 端口。支持 Wispbyte 网页回源、VPS 直连、IP 节点和域名节点，启动后自动生成 Mihomo 配置。
+用一个 Python 脚本启动博客、管理页面和 AnyTLS 服务。浏览器打开 **Daybreak Journal**，Mihomo 客户端连接同一个公网 TCP 端口。Python 负责网页、配置生成和进程管理，带 AnyTLS 模块的 Caddy 负责 TLS 和节点连接。
 
-首页是英文个人博客 **Daybreak Journal**，采用单页布局，页底提供两个 JSON API 直达链接。
+首页公开访问。点击页脚右下角的 **`···`**，使用 `admin` 和节点密码登录，即可查看运行状态、复制接口链接、获取节点 JSON 或下载完整的 Mihomo YAML。
 
+> **部署前先看端口。** 完整模式需要平台允许长期运行 Python 和 Caddy，并提供公网可达的原始 TCP 端口。如果平台只允许通过 Uvicorn 加载 Web 应用，可以运行博客和管理页面，节点配置接口会返回 `503 web_only`。
+
+[快速开始](#quickstart) · [选择入口](#entry) · [部署示例](#examples) · [环境变量](#settings) · [管理和接口](#api) · [排查问题](#faq)
+
+<a id="quickstart"></a>
 ## 1. 快速开始
 
-1. 将 [anytls_wispbyte.py](./anytls_wispbyte.py) 上传到服务端，建议使用 Python 3.11 或更新版本。
-2. 在平台面板设置环境变量。保留平台网页入口可使用下方的 Wispbyte 示例，VPS 直连可使用域名示例。
-3. 启动脚本，确认控制台显示共享入口。将生成的 `anytls/mihomo.yaml` 导入支持 AnyTLS 的 Mihomo 客户端。
+### 先选一种启动方式
+
+| 目标 | 启动命令 | 能用的功能 |
+| --- | --- | --- |
+| Linux 服务器或允许自定义启动命令的平台 | `python3 app.py` | 首页、管理页面、AnyTLS、JSON、YAML |
+| 平台要求脚本名为 `main.py` | `python3 main.py` | 与上一行相同 |
+| Docker 部署 | 使用仓库的 `Dockerfile` | 容器启动完整服务，需映射 TCP 端口 |
+| 仅托管 Python Web 应用 | `uvicorn app:app` 或 `uvicorn main:app` | 首页、管理页面、状态和路由列表 |
+
+### 在 Linux 上启动完整服务
+
+1. 下载仓库 ZIP 并解压，进入能看到 `app.py` 的目录。也可以只上传 `app.py`。建议使用 Python 3.11 或更新版本。
+2. 确认服务器的公网 IP、内部监听端口和外部 TCP 映射端口。下例假设内外端口均为 `12180`。请将文档示例 IP 换成实际公网 IP。
+3. 在 Bash 中运行以下命令。密码通过交互输入，至少 8 个字符。使用托管面板时，请将这些变量逐项填入平台的环境变量或密钥设置。
 
 ```bash
-python3 anytls_wispbyte.py
+export DEPLOYMENT=wispbyte
+export ANYTLS_MODE=ip
+export PUBLIC_SERVER_HOST=203.0.113.10
+export SNI=anytls.local
+export PORT=12180
+read -rs -p '输入节点和管理页面共用的密码: ' PW
+echo
+export PW
+python3 app.py
 ```
 
-如果平台入口固定为 `main.py`，可将脚本改名后运行 `python3 main.py`。下面的配置块是环境变量示例，在托管面板中逐项填写即可。请把示例 IP、域名、端口和密码换成自己的值。环境变量优先于脚本中的默认值。
+首次启动时，脚本检查 Caddy 模块，按需从 GHCR 下载并校验镜像层，生成配置并启动 Caddy。自动下载支持 Linux amd64 和 arm64。已有可执行文件时，可用 `CADDY_BIN` 指向包含 AnyTLS 模块的 Caddy。
 
-Linux `amd64` 和 `arm64` 可以自动从 GHCR 获取预编译 Caddy。也可以用 `CADDY_BIN` 指向已有的可执行文件，前提是它包含 `caddy.listeners.anytls` 模块。Python 部分只使用标准库。
+### 如何确认部署成功
 
-## 2. 运行方式
+- **网页**　访问首页，确认出现 Daybreak Journal。纯 IP 示例可用 `http://203.0.113.10:12180/` 测试公开首页。请通过可信 HTTPS 登录。
+- **进程**　打开 `/api/status`，确认 `status` 为 `running` 且有 `caddy_pid`。这说明本地 Caddy 进程仍在运行。
+- **配置**　检查 `/api/mihomo.json` 中的 `server` 和 `port` 是否与平台公布的公网 TCP 地址一致。
+- **连接**　将 `/mihomo.yaml` 导入支持 AnyTLS 的 Mihomo 客户端，从外部网络测试连接。此步骤能验证公网映射和节点认证。
 
-| 部署模式 | 公网入口 | 网页访问 |
-| --- | --- | --- |
-| `DEPLOYMENT=wispbyte` | 同一 TCP 端口接收 HTTP、HTTPS 和 AnyTLS | 可以保留平台分配的网页域名，也可以直接访问公开的 HTTP 端口 |
-| `DEPLOYMENT=direct` | Caddy 在同一 TCP 端口处理 HTTPS 和 AnyTLS | 通过直连域名或 IP 访问 HTTPS |
+<a id="entry"></a>
+## 2. 文件、启动入口和流量分流
+
+### 仓库中每个文件的作用
+
+| 文件 | 用途 |
+| --- | --- |
+| `app.py` | 默认完整脚本，可以独立运行 |
+| `main.py` | 同一份完整代码，适配要求此文件名的平台 |
+| `requirements.txt` | 声明 FastAPI 和 Uvicorn 的版本，供构建或 ASGI 模式使用 |
+| `Dockerfile` | 从镜像复制 Caddy，安装 Python 依赖，选择启动脚本 |
+| `README.md` | 本文档 |
+
+两个 Python 文件可以只保留一个。若同时保留，请同步修改，避免平台切换入口时运行不同版本。不要在同一端口同时启动两个脚本。
+
+**Docker 怎样选择文件？** 容器启动时先检查 `/app/app.py`。文件存在就执行 `python app.py`，只有找不到它时才执行 `python main.py`。如果 `app.py` 启动报错，容器不会改跑另一个文件。当前 Dockerfile 没有读取 `START_FILE`。
+
+### 两种完整部署模式
 
 ```text
-Wispbyte 共享入口
-平台网页回源 ── HTTP ──┐
-公网直连 ── HTTPS/AnyTLS ─┴─ PORT
-                           ├─ HTTP → Python 首页和 API
-                           └─ TLS  → Caddy → HTTPS 首页和 API，或 AnyTLS
+wispbyte（默认）
+公网 TCP → Python 共享端口 PORT
+           ├─ HTTP → 首页和 API
+           └─ TLS  → 本地 Caddy
+                     ├─ HTTPS  → Python 首页和 API
+                     └─ AnyTLS → 节点连接
 
-直连共享入口
-公网直连 ── HTTPS/AnyTLS ── PORT（Caddy）
-                           ├─ HTTPS → Python 首页和 API
-                           └─ AnyTLS → 代理转发
+direct
+公网 TCP → Caddy 监听 PORT
+           ├─ HTTPS  → Python 内部端口 WEB_PORT
+           └─ AnyTLS → 节点连接
 ```
 
-平台的普通 HTTP/HTTPS 反向代理用于网页。AnyTLS 需要公网可达的原始 TCP 入口。两者可以到达服务器的同一个监听端口，但平台对外的网页端口和节点拨号端口可能不同。[Cloudflare 代理端口说明](https://developers.cloudflare.com/fundamentals/reference/network-ports/)
+`wispbyte` 适合平台通过 HTTP 回源、客户端通过原始 TCP 直连的场景。`direct` 适合由 Caddy 直接接收公网 TLS 的服务器。两种模式都可以让客户端和网站共用服务器上的一个 TCP 入口。
 
-## 3. IP 和域名怎么选
+### Enzica 和其他 Python 托管平台
 
-### Wispbyte 网页域名 + AnyTLS 直连 IP
+先确认平台实际执行的命令。若可自定义启动命令，完整模式填写 `python3 app.py`。若仅能填 ASGI 应用对象，填写 `app:app` 或 `main:app`。前一个名字是模块名，后一个是模块中的 FastAPI 对象。
 
-适合平台分配了网页子域名，同时面板提供公网 IP 和 TCP 映射的情况。将 `PORT` 设为容器主监听端口。
+```bash
+# 仅 Web 模式。先在平台中设置 PW 和 PORT
+python3 -m pip install -r requirements.txt
+python3 -m uvicorn app:app --host 0.0.0.0 --port "${PORT:-8000}"
+```
+
+- 直接运行脚本时，Python 网页部分使用标准库，不依赖 FastAPI 或 Uvicorn。
+- ASGI 模式下，FastAPI 提供 Web 应用，Uvicorn 负责接收 HTTP 请求。导入模块时若缺少 FastAPI，脚本默认尝试用 pip 安装到运行目录。Uvicorn 需要提前安装。
+- `requirements.txt` 指定 `fastapi==0.168.3` 和 `uvicorn>=0.30,<1`。建议在构建阶段安装，避免启动时依赖网络。设置 `AUTO_INSTALL=0` 可关闭 FastAPI 自动安装。
+
+<a id="examples"></a>
+## 3. 部署示例
+
+以下配置均需另外设置 **`PW`**。示例域名和 IP 为占位值。面板中每行对应一个环境变量。脚本不会自动加载项目里的 `.env` 文件。
+
+### A. 平台网页域名 + 公网 IP 节点
+
+假设访客打开 `https://site.example.com`，平台将网页请求转发到容器的 `12180`，同时把公网 TCP 端口 `32180` 映射到同一个容器端口。
 
 ```dotenv
 DEPLOYMENT=wispbyte
@@ -53,30 +112,25 @@ DOMAIN=site.example.com
 PUBLIC_SERVER_HOST=203.0.113.10
 SNI=site.example.com
 PORT=12180
+PUBLIC_SERVER_PORT=32180
 WEB_ORIGIN_SCHEME=http
-ANYTLS_PASSWORD=replace-with-a-long-random-password
 ```
 
-访客打开平台的网页域名，Mihomo 连接公网 IP 的 TCP 端口。示例假定公网端口也为 `12180`。如果公网映射端口不同，另设 `PUBLIC_SERVER_PORT` 为客户端实际连接的端口。
+此时 Mihomo 应连接 **`203.0.113.10:32180`**。网页域名能正常打开，并不能证明公网 TCP 映射已经生效。若平台自动注入 `PORT`，沿用平台分配的值。
 
-### 只有公网 IP
+### B. 只有公网 IP
 
 ```dotenv
 DEPLOYMENT=wispbyte
 ANYTLS_MODE=ip
-DOMAIN=
 PUBLIC_SERVER_HOST=203.0.113.10
 SNI=anytls.local
 PORT=12180
-WEB_ORIGIN_SCHEME=http
-ANYTLS_PASSWORD=replace-with-a-long-random-password
 ```
 
-在面板里明确留空 `DOMAIN`。如果面板不能保存空值，就在脚本配置区将 `DOMAIN` 改为 `""`。`anytls.local` 是 TLS 握手使用的名称，无需添加 DNS 记录。Mihomo 拨公网 IP。网页可访问 `http://203.0.113.10:12180/`，也可使用 HTTPS 并在客户端信任 Caddy 的本地 CA。
+清除旧的 `DOMAIN`。客户端直接连接公网 IP，`anytls.local` 仅用作 TLS 握手名称。此模式默认使用 Caddy 本地 CA。登录前请先建立可信的 HTTPS 访问方式，或使用受信任的管理通道。
 
-### 用直连域名作为 AnyTLS 节点地址
-
-将自有域名的 `A` 记录指向服务器公网 IPv4。使用 Cloudflare 管理 DNS 时，选择 **仅 DNS**，让客户端直达原始 TCP 端口。
+### C. VPS + 直连域名
 
 ```dotenv
 DEPLOYMENT=direct
@@ -84,62 +138,165 @@ ANYTLS_MODE=domain
 DOMAIN=node.example.com
 SNI=node.example.com
 PORT=443
+WEB_PORT=8080
 TLS_MODE=auto
 MIHOMO_SKIP_CERT_VERIFY=false
-ANYTLS_PASSWORD=replace-with-a-long-random-password
 ```
 
-清空旧的 `PUBLIC_SERVER_HOST` 和 `SERVER_HOST`，让 Mihomo 使用 `DOMAIN` 拨号。上述示例以 VPS 直连为例，Caddy 会为满足验证条件的域名管理 HTTPS 证书。若托管平台需要保留 HTTP 网页回源，可以使用 `DEPLOYMENT=wispbyte` 和平台主端口。Wispbyte 模式默认使用 Caddy 本地 CA，客户端要正常校验证书，需要信任该 CA 或配置受信证书。[Caddy 自动 HTTPS 文档](https://caddyserver.com/docs/automatic-https)
+将域名解析到服务器公网 IP，确保原始 TCP 流量能直达服务器，并满足证书签发条件。清除旧的 `PUBLIC_SERVER_HOST` 和 `SERVER_HOST`，让客户端使用 `DOMAIN`。显式设置 `SNI` 与证书名称一致。内部 `WEB_PORT` 必须与 `PORT` 不同。
 
-## 4. 常用环境变量
+### D. Docker 构建和运行
 
-| 变量 | 用途 |
-| --- | --- |
-| `DEPLOYMENT` | 默认 `wispbyte`，也可选 `direct` |
-| `ANYTLS_MODE` | 默认 `ip`。用直连域名拨号时设为 `domain` |
-| `DOMAIN` | 域名模式的目标名称，也可作为 Wispbyte 网页域名。纯 IP 部署可明确留空 |
-| `PUBLIC_SERVER_HOST` | 覆盖 Mihomo 的拨号地址，优先于 `SERVER_HOST`。IP 模式建议填面板分配的公网 IP |
-| `SNI` / `ANYTLS_SNI` | TLS 握手名称，优先读取 `SNI`。必须是具体 DNS 名称。IP 模式可用 `anytls.local` |
-| `PORT` | 共享监听端口。优先级为 `PORT` → `ANYTLS_PORT` → `SERVER_PORT` → 自动选择本地空闲端口 |
-| `PUBLIC_SERVER_PORT` | Mihomo 实际连接的公网端口。省略时与监听端口相同 |
-| `ANYTLS_PASSWORD` | 至少 8 个字符。留空时，每次运行会生成新的随机密码 |
-| `TLS_MODE` | 默认 `auto`。设为 `internal` 使用 Caddy 本地 CA。IP 和 Wispbyte 模式默认采用本地 CA |
-| `WEB_ORIGIN_SCHEME` | 默认 `http`。平台需要 HTTPS 回源时设为 `https`，并配置平台信任的源站证书 |
-| `WEB_ORIGIN_CERT` / `WEB_ORIGIN_KEY` | 成对填写 PEM 证书链和私钥的文件路径，用于对应的 TLS 站点 |
-| `MIHOMO_SKIP_CERT_VERIFY` | 默认 `true`，生成的 Mihomo 配置会跳过证书身份校验。使用受信证书或在客户端信任本地 CA 后可设为 `false` |
-| `PRINT_MIHOMO_CONFIG` | 默认 `true`，完整 YAML 会打印到控制台。设为 `false` 仅生成文件 |
+保留 Dockerfile、requirements.txt 和至少一个 Python 入口。以下命令在仓库根目录执行，沿用示例 A 的端口映射。先在当前终端设置并导出 `PW`。
 
-托管平台建议显式设置 `PORT`。脚本自动分配的是本地监听端口，公网映射仍由平台决定。默认控制台输出、`mihomo.yaml`、`config.json` 和生成的 `Caddyfile` 都可能包含节点密码，发布仓库或分享日志前请删去敏感值。
+```bash
+docker build -t daybreak-anytls .
+docker run -d --name daybreak \
+  -p 32180:12180/tcp \
+  -e PW -e PORT=12180 -e PUBLIC_SERVER_PORT=32180 \
+  -e PUBLIC_SERVER_HOST=203.0.113.10 -e SNI=site.example.com \
+  -e DOMAIN=site.example.com -e DEPLOYMENT=wispbyte \
+  -e DATA_DIR=/data -v daybreak-data:/data \
+  daybreak-anytls
+docker logs --tail 50 daybreak
+```
 
-## 5. 页面、接口和运行文件
+`-p` 左侧是宿主机端口，右侧是容器端口。命名卷用于保存配置和证书。使用平台域名时，还要在平台设置网页回源地址。Dockerfile 构建时从 `ghcr.io/evaneonf/caddy-anytls:latest` 复制 Caddy 到 `/tmp/local/bin/caddy`。
 
-| 路径 | 响应 |
-| --- | --- |
-| `/` | Daybreak Journal 英文博客首页 |
-| `/api/status` | JSON 服务状态 |
-| `/api/routes` | JSON 路由列表 |
-| `/py`、`/py/` | 跳转至首页 |
+<a id="settings"></a>
+## 4. 环境变量和密码
 
-默认生成文件与运行目录：
+### 一个密码用于三处
+
+节点连接、浏览器登录和 API 调用共用同一个密码。程序按以下顺序选择第一个非空值，忽略首尾空白。
 
 ```text
-anytls/
-├── Caddyfile       # Caddy 和 AnyTLS 配置
-├── config.json     # 服务连接信息
-├── mihomo.yaml     # Mihomo 客户端配置
-├── app.log         # 脚本日志
-├── .local/bin/     # 默认下载的 Caddy 二进制文件
-└── caddy/          # Caddy 证书和运行数据
+PW → ANYTLS_PASSWORD → PASSWORD（环境变量）→ 脚本中的 PASSWORD
 ```
 
+例如，面板已设置 `PW` 时，只修改 `PASSWORD` 不会改变登录密码。建议只保留一个变量，使用平台密钥管理功能设置足够长的随机值。当前版本不读取 `API_TOKEN`。
+
+- **完整模式**要求至少 8 个字符。全部留空时，每次启动都会生成新的随机密码。默认不在控制台打印密码，首次部署建议主动设置 `PW`。
+- **仅 Web 模式**不会生成随机密码。密码为空或不足 8 个字符时，受保护的页面和 API 会拒绝访问。
+- **更换密码**后重启服务，重新登录并更新客户端配置。浏览器若缓存旧凭据，可用隐私窗口重新验证。
+
+### 地址和端口
+
+| 变量 | 默认值或选择规则 | 说明 |
+| --- | --- | --- |
+| `DEPLOYMENT` | `wispbyte` | 可选 `direct`，控制谁接收公网连接 |
+| `ANYTLS_MODE` | `ip` | 可选 `domain`，控制客户端使用的节点地址 |
+| `DOMAIN` | 空 | 域名模式必填。只填主机名，不带协议、端口或路径 |
+| `PUBLIC_SERVER_HOST` | 优先于 `SERVER_HOST` | IP 模式建议明确填写真实入口 IP。自动探测到的出口 IP 可能与入口不同 |
+| `SNI` | 依次读取 `SNI`、`ANYTLS_SNI`、`docs.microsoft.com` | 建议显式填自己的握手域名，与服务端证书匹配 |
+| `PORT` | `PORT` → `ANYTLS_PORT` → `SERVER_PORT` | 都未设置时自动选本地空闲端口，平台未必会对外映射 |
+| `PUBLIC_SERVER_PORT` | 与监听端口相同 | 写入 JSON 和 YAML 的公网 TCP 端口 |
+| `LISTEN_HOST` | `0.0.0.0` | 共享入口绑定地址 |
+| `WEB_HOST` / `WEB_PORT` | `127.0.0.1` / `8080` | `direct` 的内部网页服务。`wispbyte` 会改用共享监听地址和端口 |
+
+### 证书、依赖和日志
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TLS_MODE` | `auto` | 可设 `internal`。IP 或 wispbyte 模式未指定证书时使用本地 CA |
+| `WEB_ORIGIN_SCHEME` | `http` | 平台使用 HTTPS 回源时设为 `https`，并核对域名和证书 |
+| `WEB_ORIGIN_CERT` / `WEB_ORIGIN_KEY` | 空 | 须成对填写证书链与私钥文件路径 |
+| `MIHOMO_SKIP_CERT_VERIFY` | `true` | 默认跳过服务器身份校验。配置受信任证书或信任本地 CA 后建议设为 `false` |
+| `PRINT_MIHOMO_CONFIG` | `false` | 开启后会把包含密码的完整 YAML 打到日志 |
+| `CADDY_BIN` | `DATA_DIR/.local/bin/caddy` | 可指定已有的 Caddy 可执行文件，Docker 镜像已设置此项 |
+| `CADDY_IMAGE` / `CADDY_IMAGE_TAG` | `ghcr.io/evaneonf/caddy-anytls` / `latest` | 脚本下载预编译文件时使用。Docker 构建使用 Dockerfile 中的镜像地址 |
+| `CADDY_LOG_LEVEL` / `LOG_LEVEL` | `ERROR` / `INFO` | 分别控制 Caddy 和 Python 日志 |
+| `APP_PATH` / `DATA_DIR` | 系统临时目录 / `APP_PATH/anytls-<UID>` | 建议需要持久化时显式指定独立的 `DATA_DIR` |
+
+<a id="api"></a>
+## 5. 页面、API 和运行文件
+
+### 浏览器登录
+
+打开首页，滑到最下方，点击右侧 **`···`**。浏览器弹出 HTTP Basic 验证框后，用户名填 **`admin`**，密码填实际生效的节点密码。登录后点击「复制链接」只会复制 URL，其他设备打开时仍需验证。
+
+> **请通过可信 HTTPS 访问管理页面和接口。** 入口位置不提供访问保护。JSON 和 YAML 包含可直接使用的节点密码，请勿把返回内容贴入公开仓库、截图或工单。
+
+| GET 路径 | 需要登录 | 返回内容 |
+| --- | :---: | --- |
+| `/`、`/py`、`/py/` | 否 | Daybreak Journal 首页 |
+| `/links`、`/docs` | 是 | 管理页面、链接和接口说明 |
+| `/api/status` | 是 | 运行状态、部署模式、监听端口、Caddy PID 和时间戳 |
+| `/api/routes` | 是 | 路由名称、路径和响应类型 |
+| `/api/mihomo` | 是 | 配置是否就绪、下载路径、JSON 路径和服务端文件路径 |
+| `/api/mihomo.json` | 是 | 当前进程内的单个 Mihomo 节点对象 |
+| `/mihomo.yaml` | 是 | 可导入客户端的完整 YAML，包含节点、策略组和规则 |
+
+### 命令行调用
+
+将 `BASE_URL` 改成可通过可信 HTTPS 访问的网站地址。使用 `--user admin` 时，curl 会提示输入密码，无需把密码写进命令。
+
+```bash
+BASE_URL=https://site.example.com
+curl -fsS --user admin "$BASE_URL/api/status"
+curl -fsS --user admin "$BASE_URL/api/mihomo.json"
+
+# 限制新下载文件的读取权限
+umask 077
+curl -fsS --user admin "$BASE_URL/mihomo.yaml" -o mihomo.yaml
+```
+
+自动化调用也支持 Bearer 验证。以下示例假设调用端已将实际生效的密码存入 `PW`。如果服务端使用 `PASSWORD`，传入同一个密码值即可。
+
+```bash
+curl -fsS -H "Authorization: Bearer ${PW}" "$BASE_URL/api/mihomo.json"
+```
+
+### JSON 示例
+
+按示例 A 配置后，节点接口返回以下结构。示例密码已隐藏，实际接口返回完整密码。
+
+```json
+{
+  "name": "AnyTLS-Server",
+  "type": "anytls",
+  "server": "203.0.113.10",
+  "port": 32180,
+  "password": "<已隐藏>",
+  "sni": "site.example.com",
+  "skip-cert-verify": true
+}
+```
+
+**动态读取的范围**　每次请求 JSON 时，程序用当前 Python 进程中的地址、端口、密码和 SNI 组装对象。YAML 下载使用启动时生成的内存副本。两者都不依赖请求时读取磁盘文件，也不会实时查询 Caddy 的连接数、流量或外部修改。修改面板变量后需要重启进程。
+
+### 运行文件
+
+默认目录通常是 Linux 下的 `/tmp/anytls-<UID>/`。例如进程 UID 为 1000 时，默认目录是 `/tmp/anytls-1000/`。
+
+```text
+DATA_DIR/
+├── Caddyfile          Caddy 监听、证书和节点配置
+├── config.json        服务地址、密码、端口和文件路径
+├── mihomo.yaml        启动时生成的客户端配置
+├── app.log            Python 运行日志
+├── .local/bin/caddy   脚本自行下载时的默认位置
+├── caddy/             证书和运行数据
+└── caddy-config/      Caddy 配置目录
+```
+
+运行目录须由当前用户拥有，组用户和其他用户不能拥有写权限。临时目录可能随实例重建而清空。需要保留证书时，请将 `DATA_DIR` 指向持久化目录。不要把运行文件、私钥或含真实密码的环境文件提交到 Git。
+
+<a id="faq"></a>
 ## 6. 常见问题
 
-| 现象 | 检查方法 |
+| 现象 | 优先检查 |
 | --- | --- |
-| 网页正常，Mihomo 握手超时 | 检查节点是否拨到了平台的网页代理域名。改用面板的公网 IP 和实际 TCP 映射端口，或使用仅 DNS 的直连域名 |
-| `sni is required` | 检查启动的是带 SNI 兼容修复的当前脚本。给 `SNI` 填具体 DNS 名称后重启，例如纯 IP 模式填 `anytls.local` |
-| IP 网页的 HTTPS 显示证书警告 | Caddy 为 IP 默认使用本地 CA。按需信任这套 CA，或使用受信证书。Wispbyte 的普通 HTTP 回源可以继续使用平台提供的网页 HTTPS |
-| 重启后旧节点认证失败 | 如果之前留空了 `ANYTLS_PASSWORD`，随机密码会随进程重启而变化。固定新密码并重新导入生成的 YAML |
-| 平台分配的端口与 Mihomo 显示的端口不同 | `PORT` 填服务器监听端口，`PUBLIC_SERVER_PORT` 填平台公布的 TCP 映射端口 |
+| 平台提示 `No web app was found` | 检查构建根目录能否直接看到 `app.py` 或 `main.py`。若 ZIP 多一层目录，将工作目录指向源码所在层。确认平台选择了 Python 脚本、Docker 或 ASGI 中的哪种入口 |
+| 首页能打开，配置接口返回 `503 web_only` | 当前运行的是 ASGI 网页模式。要提供节点配置，请改用直接执行脚本或 Docker，并确认有原始 TCP 映射 |
+| 配置接口返回 `503 not_ready` | Caddy 还未运行或正在重启。检查下载、模块校验、Caddyfile 验证和端口占用日志 |
+| 返回 `401 unauthorized` | 核对用户名 `admin`、密码优先级、最少 8 字符和代理是否转发 `Authorization`。旧的 `API_TOKEN` 已不生效 |
+| `/api/mihomo` 没有节点密码 | 这是下载信息接口。读取节点参数请访问 `/api/mihomo.json` |
+| 运行状态正常，客户端握手超时 | 核对公网 IP、TCP 放行规则、宿主机到容器的映射，以及客户端是否误连了只转发网页的域名 |
+| Mihomo 中端口不正确 | `PORT` 填服务器监听端口，`PUBLIC_SERVER_PORT` 填客户端连接的公网端口 |
+| 证书警告或 SNI 错误 | 检查 `SNI` 是否为具体域名、证书是否覆盖该名称、客户端是否信任签发 CA。不要在证书警告页面输入密码 |
+| 重启后旧节点认证失败 | 未固定密码时，完整模式会重新生成随机密码。固定 `PW` 后重启并重新导入 YAML |
+| FastAPI 自动安装失败 | 检查 pip、网络和目录权限。优先在构建阶段运行 `python3 -m pip install -r requirements.txt` |
+| 修改 `main.py` 后 Docker 行为没变 | 两个文件同时存在时，Docker 优先运行 `app.py`。同步修改或只保留需要的入口，重新构建镜像 |
 
-文档结构参考 [free-py README](https://github.com/albertniu-art/free-py/blob/main/README.md)。配置字段和路径以本目录的 [anytls_wispbyte.py](./anytls_wispbyte.py) 为准。
+排查时先确认启动命令，再检查 `/api/status`。分享诊断信息时，请隐去真实密码、授权头、私钥和完整客户端配置。
