@@ -13,9 +13,11 @@
 
 ### FastAPI 异步启动
 
-使用 `python3 main.py` 或 `uvicorn main:app --workers 1 --lifespan on`。Docker 需设置 `START_FILE=main.py`。程序启动时立即创建后台线程，无需先访问网页。端口选择和密码检查仍在启动阶段完成。后台负责地址探测、Caddy 检查和下载、配置验证、启动与重试。默认共享模式下 HTTP 可先响应，直连 HTTPS 和 AnyTLS 仍需等 Caddy 就绪。
+使用 `python3 main.py` 或 `uvicorn main:app --workers 1 --lifespan on`。Docker 需设置 `START_FILE=main.py`。优先由 FastAPI 生命周期启动。平台跳过生命周期时，首次 GET 或 HEAD 请求会立即创建后台线程，网页无需等待 Caddy 下载完成。进程内锁防止并发请求重复启动，文件锁防止多个进程同时操作同一运行目录。后台负责地址探测、Caddy 检查和下载、配置验证、启动与重试。默认共享模式下 HTTP 可先响应，直连 HTTPS 和 AnyTLS 仍需等 Caddy 就绪。
 
-登录后打开 `/api/status`。`starting` 表示正在初始化，`retrying` 表示失败后正在等待重试，`running` 表示进程已通过本地 TCP 监听检查。`inactive` 表示未运行 lifespan。`stage` 标识当前步骤，`detail` 提供提示。重试间隔从 3 秒逐步增加至 60 秒。Mihomo 接口在本地监听就绪前返回 HTTP 503，避免误发尚不可用的配置。公网连通性需另行测试。
+登录后打开 `/api/status`。`starting` 表示正在初始化，`retrying` 表示失败后正在等待重试，`running` 表示进程已通过本地 TCP 监听检查。查看 startup_trigger 确认触发来源，lifespan 表示正常启动，first_request 表示首次请求兜底。failed/thread 表示线程创建失败。`stage` 标识当前步骤，`detail` 提供提示。重试间隔从 3 秒逐步增加至 60 秒。Mihomo 接口在本地监听就绪前返回 HTTP 503，避免误发尚不可用的配置。公网连通性需另行测试。
+
+首次请求启动仍需要允许长期后台进程、可写目录和公网 TCP 映射。平台冻结进程或强制终止容器时，后台线程也会停止。
 
 本次异步调整仅适用于 main.py。原生 app.py 保持原启动顺序。
 
@@ -63,7 +65,7 @@ python3 app.py
 | 文件 | 用途 |
 | --- | --- |
 | `app.py` | 默认完整脚本，可以独立运行 |
-| `main.py` | 独立 FastAPI 版本，在 lifespan 中生成配置、管理 Caddy 及异常重启 |
+| `main.py` | 独立 FastAPI 版本，由 lifespan 或首次请求触发生成配置、管理 Caddy 及异常重启 |
 | `requirements.txt` | 声明 FastAPI 和 Uvicorn 的版本，供构建或 ASGI 模式使用 |
 | `Dockerfile` | 从镜像复制 Caddy，安装 Python 依赖，选择启动脚本 |
 | `README.md` | 本文档 |
@@ -94,7 +96,7 @@ direct
 
 平台允许自定义命令时，优先用 `python3 main.py` 启动 FastAPI。程序将 Uvicorn 绑定在本机动态端口，外层分流器接收公网连接。两个直接执行的入口都按 `PORT → ANYTLS_PORT → SERVER_PORT → 自动选空闲端口` 的顺序选端口。未配置时可从启动日志和 `/api/status` 查看结果。自动选取的端口仍需平台对外映射。
 
-平台强制加载 ASGI 时，应用对象填 **`main:app`**，使用单个 worker 并保持 lifespan 开启。以网页端口 8000、节点 TCP 端口 12180 为例，先设置 `PW` 和 `PUBLIC_SERVER_HOST`，再执行以下命令。
+平台强制加载 ASGI 时，应用对象填 **`main:app`**，使用单个 worker，建议开启 lifespan，平台不支持时自动使用首次请求兜底。以网页端口 8000、节点 TCP 端口 12180 为例，先设置 `PW` 和 `PUBLIC_SERVER_HOST`，再执行以下命令。
 
 ```bash
 export PORT=8000 ANYTLS_PORT=12180
